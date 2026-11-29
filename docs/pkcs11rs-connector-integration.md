@@ -131,7 +131,7 @@ physical and virtual devices can execute concurrently.
 ## Persistence and ownership
 
 The `virtual-yubihsm-core/persistent-runtime` feature composes the generic
-`software-key-core/state-persistence` coordinator with the device state
+[`durable-state`](https://github.com/qpernil/software-key-core/tree/main/crates/durable-state) coordinator with the device state
 machine. The USB, I2C, and embedded frontends all use this API. For each instance:
 
 - the state file is `STATE_DIRECTORY/yubihsm-<serial>.cbor`;

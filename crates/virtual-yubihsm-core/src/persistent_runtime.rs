@@ -1,10 +1,8 @@
 //! Shared persistent device ownership for transport frontends.
 
 use crate::{Device, DeviceConfig, Frame, SessionAuthorization};
-pub use software_key_core::state_persistence::PersistenceMode;
-use software_key_core::state_persistence::{
-    StateLock, StatePersistence, StatePersistenceHandle, replace_file_atomically,
-};
+pub use durable_state::PersistenceMode;
+use durable_state::{StateLock, StatePersistence, StatePersistenceHandle, replace_file_atomically};
 use std::{
     fs, io,
     path::{Path, PathBuf},

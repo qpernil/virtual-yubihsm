@@ -99,7 +99,7 @@ The default core is a synchronous in-memory device. Its optional
 bootstrap, mutation accounting, immediate or batched persistence, session
 cleanup, and final flush used by the USB, I2C, and embedded-connector
 frontends. Generic locking and durable-write scheduling come from
-`software-key-core/state-persistence`; state format and lifecycle remain here.
+[`durable-state`](https://github.com/qpernil/software-key-core/tree/main/crates/durable-state); state format and lifecycle remain here.
 Those frontends retain their distinct transport loops and do not carry
 independent copies of the durable device lifecycle.
 
