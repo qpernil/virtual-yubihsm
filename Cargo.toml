@@ -20,7 +20,7 @@ software-key-core = { path = "../software-key-core" }
 
 [features]
 # Build the ordinary worker against simulated I/O for process tests.
-worker-harness = ["usb-gadget-worker-io/simulated"]
+worker-harness = ["dep:usb-gadget-harness", "usb-gadget-worker-io/simulated"]
 default = ["firmware-full"]
 firmware-yubihsm2 = ["virtual-yubihsm-core/firmware-yubihsm2"]
 firmware-protected-derivation = ["virtual-yubihsm-core/firmware-protected-derivation"]
@@ -31,6 +31,7 @@ libc = "0.2.191"
 virtual-yubihsm-core = { path = "crates/virtual-yubihsm-core", default-features = false, features = ["persistent-runtime"] }
 
 [target.'cfg(unix)'.dependencies]
+usb-gadget-harness = { path = "../usb-gadget-supervisor/crates/usb-gadget-harness", optional = true }
 usb-gadget-worker-io = { path = "../usb-gadget-supervisor/crates/usb-gadget-worker-io" }
 usb-gadget-worker = { path = "../usb-gadget-supervisor/crates/usb-gadget-worker" }
 display-backends = { path = "../display-backends" }
@@ -38,9 +39,6 @@ display-backends = { path = "../display-backends" }
 [[bin]]
 name = "virtual-yubihsm-worker"
 path = "src/main.rs"
-
-[dev-dependencies]
-usb-gadget-harness = { path = "../usb-gadget-supervisor/crates/usb-gadget-harness" }
 
 [[test]]
 name = "worker_harness"
