@@ -199,6 +199,21 @@ Its ordered IN writer keeps command reception independent of a pending response
 terminator. USB framing is outside the core and does not apply to embedded or
 I2C frame adapters.
 
+## RSA validation performance
+
+RSA generation and imports include key validation in the virtual device.
+Private key creation includes primality checks and a pairwise test, while
+public-only imports use partial public-key validation. Ordinary signing,
+decryption, and trusted state restoration do not repeat those checks. The
+[shared RSA validation design](https://github.com/qpernil/software-key-core/blob/main/docs/rsa-key-validation.md)
+describes the checks and their assurance limits.
+
+The [RSA benchmark report](https://github.com/qpernil/pkcs11rs/blob/master/docs/rsa-validation-performance.md)
+records RSA-2048, RSA-3072, and RSA-4096 command timings on virtual targets,
+with separate in-process measurements that isolate validation costs. The
+report includes the benchmark procedures and raw samples. End-to-end timings
+include session, transport, and storage costs and depend on the target.
+
 ## Adding scenarios
 
 Each expectation belongs in the common runner unless it is inherently tied to
