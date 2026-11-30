@@ -1,5 +1,10 @@
 //! Unprivileged YubiHSM 2 protocol worker for `usb-gadget-supervisor`.
 
+// Cargo's unused-dependency lint checks normal targets separately from
+// integration tests. The worker_harness test uses this optional dependency.
+#[cfg(all(unix, feature = "worker-harness"))]
+use usb_gadget_harness as _;
+
 #[cfg(unix)]
 mod buttons;
 #[cfg(any(unix, test))]
