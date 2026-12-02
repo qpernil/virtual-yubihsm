@@ -72,6 +72,7 @@ pub enum Capability {
     DecapsulateMlKem = 0x3c,
     EncapsulateHybridKem = 0x3d,
     DecapsulateHybridKem = 0x3e,
+    SignCompositeMlDsa = 0x3f,
 }
 
 impl Capability {
@@ -83,6 +84,7 @@ impl Capability {
             | Self::EncapsulateMlKem
             | Self::DecapsulateMlKem
             | Self::EncapsulateHybridKem
+            | Self::SignCompositeMlDsa
             | Self::DecapsulateHybridKem => crate::FirmwareProfile::compiled().post_quantum(),
             _ => true,
         }
@@ -149,6 +151,7 @@ impl CapabilitySet {
             Capability::DecapsulateMlKem,
             Capability::EncapsulateHybridKem,
             Capability::DecapsulateHybridKem,
+            Capability::SignCompositeMlDsa,
         ] {
             if !capability.supported_by_firmware() {
                 self.remove(capability);

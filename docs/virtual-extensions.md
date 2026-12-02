@@ -15,13 +15,14 @@ YubiHSM implements the same values or command forms.
 | Ed448 | algorithm 58 | Existing asymmetric-key generate/import/public-key/`SignEddsa` commands | Existing generate, put, get-public-key and EdDSA-sign capabilities |
 | Protected volatile derivation objects | Capability `session-objects` (`0x39`) on the active Authentication Key | `SessionObject` (`0x0b`), one envelope containing generation, ECDH, composition, derivation, controlled reads, AES-CMAC verification, and deletion | `session-objects` on the authenticated session; persistent ECDH and AES sources additionally require their ordinary operation capability and domain visibility |
 | ML-DSA and ML-KEM | ML-DSA algorithms 59–61 and ML-KEM algorithms 62–64 | Existing asymmetric-key generation, seed import, public-key and object commands; `SignMlDsa` (`0x0d`), `EncapsulateMlKem` (`0x0e`), and `DecapsulateMlKem` (`0x0f`) | Existing generate/put/delete permissions plus `sign-ml-dsa` (`0x3a`), `encapsulate-ml-kem` (`0x3b`), or `decapsulate-ml-kem` (`0x3c`) on both the session and private-key object |
+| RFC 10073 composite signatures | algorithms 68–70 | Asymmetric generation, full composite private import and public retrieval; `SignCompositeMlDsa` (`0x12`) | `sign-composite-ml-dsa` (`0x3f`) on both session and private object |
 | Concrete hybrid PQ/T KEMs | algorithms 65–67 | Existing asymmetric-key generation, 32-byte seed import, public-key and object commands; `EncapsulateHybridKem` (`0x10`) and `DecapsulateHybridKem` (`0x11`) | Existing generate/put/delete permissions plus `encapsulate-hybrid-kem` (`0x3d`) or `decapsulate-hybrid-kem` (`0x3e`) on both the session and private-key object |
 
 ## Command hierarchy
 
 The wire protocol has two levels. The ordinary top-level registry contains the
-published YubiHSM commands plus seven virtual commands in the unused
-`0x0b`–`0x11` range:
+published YubiHSM commands plus eight virtual commands in the
+`0x0b`–`0x12` range:
 
 | Code | Command | Role |
 | --- | --- | --- |
@@ -32,6 +33,7 @@ published YubiHSM commands plus seven virtual commands in the unused
 | `0x0f` | `DecapsulateMlKem` | ML-KEM decapsulation |
 | `0x10` | `EncapsulateHybridKem` | Concrete hybrid PQ/T KEM encapsulation |
 | `0x11` | `DecapsulateHybridKem` | Concrete hybrid PQ/T KEM decapsulation |
+| `0x12` | `SignCompositeMlDsa` | RFC 10073 composite ML-DSA/ECDSA signing |
 
 There is no generic extension dispatcher and no command-code negotiation.
 Clients learn algorithms through the algorithm list and authorization through
@@ -74,7 +76,7 @@ There are three deployment profiles:
 | --- | --- | --- |
 | `firmware-yubihsm2` | Algorithms 1–55 and the YubiHSM 2-compatible command surface | Exercise physical-device compatibility without virtual extension commands |
 | `firmware-protected-derivation` | Baseline plus `SessionObject` and `DeriveEcdhKdf` | Keep client-side SCP11 ephemeral keys and intermediate agreements inside the device |
-| `firmware-full` | Protected-derivation profile plus X25519, X448, Ed448, ML-DSA, ML-KEM, concrete hybrid PQ/T KEMs, and direct RSA wrapping | Fully featured virtual deployments and interoperability experiments |
+| `firmware-full` | Protected-derivation profile plus X25519, X448, Ed448, ML-DSA, ML-KEM, concrete hybrid PQ/T KEMs, RFC 10073 composite signatures, and direct RSA wrapping | Fully featured virtual deployments and interoperability experiments |
 
 `firmware-full` is the default. Every profile includes the ordinary authenticated,
 encrypted YubiHSM session protocol. `firmware-protected-derivation` names
@@ -208,6 +210,45 @@ algorithm OIDs are `1.3.6.1.4.1.41482.12.1`, `.12.2`, and `.12.3` in the same
 algorithm order, with absent parameters and the raw combined public encoding
 in the BIT STRING. These private OIDs make no compatibility claim for physical
 YubiHSM firmware.
+
+### RFC 10073 composite ML-DSA signatures
+
+Algorithms 68, 69 and 70 identify `id-MLDSA44-ECDSA-P256-SHA256`,
+`id-MLDSA65-ECDSA-P384-SHA512` and `id-MLDSA87-ECDSA-P384-SHA512` respectively.
+They are available only in `firmware-full`. The shared software-key-core
+implementation owns both independently generated private components; callers
+cannot select either component as a standalone key.
+
+Generation and import reuse the asymmetric-object commands. Import and
+persistence use the complete RFC private encoding: 32-byte ML-DSA seed followed
+by DER ECPrivateKey with its named curve present and its publicKey absent.
+These values and the reported object lengths are 83, 96 and 96 bytes. Public
+retrieval returns the algorithm byte followed by the combined public value,
+with lengths 1377, 2049 and 2689 bytes. Generated-key attestation uses standard
+composite SPKI OIDs `1.3.6.1.5.5.7.6.40`, `.46` and `.49`, with absent parameters.
+
+`SignCompositeMlDsa` (`0x12`) requires capability `0x3f`. Its request layout is
+`key-id (u16 BE) | hedge-mode | prehash-id | context-length | context | PH(M)`.
+Hedging has the same 0/1/2 meanings as `SignMlDsa`. Algorithm 68 requires
+prehash `1` (SHA-256, 32 bytes); algorithms 69 and 70 require prehash `3`
+(SHA-512, 64 bytes). Other prehash selections are rejected, even when their
+output length matches. Contexts are limited to 255 bytes. Malformed digest
+lengths return WrongLength; mismatched algorithms or suite hash selections
+return InvalidData. Session/object authorization is checked before signing.
+
+The device builds the RFC prefix/label/context message representative and
+performs both private signatures inside the HSM. The response concatenates the
+fixed-width ML-DSA signature and DER ECDSA signature. Maximum lengths are 2492,
+3413 and 4731 bytes; actual ECDSA lengths vary. ML-DSA uses pure signing with
+the suite label as its FIPS context; this is distinct from HashML-DSA.
+ECDSA signing is deterministic. Verification requires both components and is
+performed by the consumer using the combined public value.
+
+Offline device tests cover generation, private import, public retrieval,
+combined signing, authorization, suite hash rejection, persistence and generated
+key attestation. Shared-core tests verify the RFC Appendix E signatures,
+encodings and self-signed certificates. PKCS11RS maps these algorithms to its
+[composite PKCS #11 mechanisms](https://github.com/qpernil/pkcs11rs/blob/master/docs/post-quantum-hybrid-signatures.md).
 
 ## Protected volatile derivation objects
 

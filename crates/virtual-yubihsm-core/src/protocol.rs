@@ -24,6 +24,8 @@ pub enum CommandCode {
     EncapsulateHybridKem = 0x10,
     /// Virtual concrete hybrid PQ/T KEM decapsulation.
     DecapsulateHybridKem = 0x11,
+    /// RFC 10073 composite signing, using the SignMlDsa request layout with suite-fixed PH(M).
+    SignCompositeMlDsa = 0x12,
     CloseSession = 0x40,
     GetStorageInfo = 0x41,
     PutOpaque = 0x42,
@@ -128,7 +130,9 @@ impl CommandCode {
             DeriveEcdhKdf => crate::FirmwareProfile::compiled().prefixed_ecdh(),
             SessionObject => crate::FirmwareProfile::compiled().session_objects(),
             SignMlDsa | EncapsulateMlKem | DecapsulateMlKem | EncapsulateHybridKem
-            | DecapsulateHybridKem => crate::FirmwareProfile::compiled().post_quantum(),
+            | SignCompositeMlDsa | DecapsulateHybridKem => {
+                crate::FirmwareProfile::compiled().post_quantum()
+            }
             _ => true,
         }
     }
@@ -150,6 +154,7 @@ impl CommandCode {
             0x0f => DecapsulateMlKem,
             0x10 => EncapsulateHybridKem,
             0x11 => DecapsulateHybridKem,
+            0x12 => SignCompositeMlDsa,
             0x40 => CloseSession,
             0x41 => GetStorageInfo,
             0x42 => PutOpaque,
@@ -256,6 +261,7 @@ impl CommandCode {
             DecapsulateMlKem => Some(Capability::DecapsulateMlKem),
             EncapsulateHybridKem => Some(Capability::EncapsulateHybridKem),
             DecapsulateHybridKem => Some(Capability::DecapsulateHybridKem),
+            SignCompositeMlDsa => Some(Capability::SignCompositeMlDsa),
             ChangeAuthenticationKey => Some(Capability::ChangeAuthenticationKey),
             PutSymmetricKey => Some(Capability::PutSymmetricKey),
             GenerateSymmetricKey => Some(Capability::GenerateSymmetricKey),

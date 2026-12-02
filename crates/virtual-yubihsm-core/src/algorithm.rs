@@ -72,6 +72,9 @@ pub enum Algorithm {
     HybridMlKem768P256 = 65,
     HybridMlKem768X25519 = 66,
     HybridMlKem1024P384 = 67,
+    CompositeMlDsa44P256 = 68,
+    CompositeMlDsa65P384 = 69,
+    CompositeMlDsa87P384 = 70,
 }
 
 impl Algorithm {
@@ -134,10 +137,10 @@ impl Algorithm {
     ];
 
     pub const fn from_byte(value: u8) -> Option<Self> {
-        if value == 0 || value > Self::HybridMlKem1024P384 as u8 {
+        if value == 0 || value > Self::CompositeMlDsa87P384 as u8 {
             return None;
         }
-        // SAFETY: every value in the inclusive range 1..=67 is represented.
+        // SAFETY: every value in the inclusive range 1..=70 is represented.
         Some(unsafe { core::mem::transmute::<u8, Self>(value) })
     }
 
@@ -155,6 +158,9 @@ impl Algorithm {
             | Self::MlKem1024
             | Self::HybridMlKem768P256
             | Self::HybridMlKem768X25519
+            | Self::CompositeMlDsa44P256
+            | Self::CompositeMlDsa65P384
+            | Self::CompositeMlDsa87P384
             | Self::HybridMlKem1024P384 => crate::FirmwareProfile::compiled().post_quantum(),
             _ => true,
         }
@@ -176,6 +182,18 @@ impl Algorithm {
             Self::MlKem512 => Some(MlKem512),
             Self::MlKem768 => Some(MlKem768),
             Self::MlKem1024 => Some(MlKem1024),
+            _ => None,
+        }
+    }
+
+    pub const fn composite_ml_dsa(
+        self,
+    ) -> Option<software_key_core::composite_ml_dsa::CompositeMlDsaConstruction> {
+        use software_key_core::composite_ml_dsa::CompositeMlDsaConstruction::*;
+        match self {
+            Self::CompositeMlDsa44P256 => Some(MlDsa44P256),
+            Self::CompositeMlDsa65P384 => Some(MlDsa65P384),
+            Self::CompositeMlDsa87P384 => Some(MlDsa87P384),
             _ => None,
         }
     }
@@ -212,6 +230,8 @@ impl Algorithm {
     /// software crypto backend.
     pub const fn asymmetric_key_length(self) -> Option<usize> {
         match self {
+            Self::CompositeMlDsa44P256 => Some(83),
+            Self::CompositeMlDsa65P384 | Self::CompositeMlDsa87P384 => Some(96),
             Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => Some(32),
             Self::MlKem512 | Self::MlKem768 | Self::MlKem1024 => Some(64),
             Self::HybridMlKem768P256 | Self::HybridMlKem768X25519 | Self::HybridMlKem1024P384 => {
@@ -237,6 +257,8 @@ impl Algorithm {
     /// This is metadata only and must not be used as a key or wire length.
     pub const fn asymmetric_object_length(self) -> Option<usize> {
         match self {
+            Self::CompositeMlDsa44P256 => Some(83),
+            Self::CompositeMlDsa65P384 | Self::CompositeMlDsa87P384 => Some(96),
             Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => Some(32),
             Self::MlKem512 | Self::MlKem768 | Self::MlKem1024 => Some(64),
             Self::HybridMlKem768P256 | Self::HybridMlKem768X25519 | Self::HybridMlKem1024P384 => {
@@ -302,7 +324,15 @@ mod tests {
             Algorithm::from_byte(67),
             Some(Algorithm::HybridMlKem1024P384)
         );
-        assert_eq!(Algorithm::from_byte(68), None);
+        assert_eq!(
+            Algorithm::from_byte(68),
+            Some(Algorithm::CompositeMlDsa44P256)
+        );
+        assert_eq!(
+            Algorithm::from_byte(70),
+            Some(Algorithm::CompositeMlDsa87P384)
+        );
+        assert_eq!(Algorithm::from_byte(71), None);
     }
 
     #[test]

@@ -124,6 +124,7 @@ pub enum ObjectMaterial {
     MontgomeryKey(SoftwareMontgomeryKey),
     MlKemKey(software_key_core::post_quantum::MlKemPrivateKey),
     HybridKemKey(software_key_core::hybrid_kem::HybridKemPrivateKey),
+    CompositeMlDsaKey(software_key_core::composite_ml_dsa::CompositeMlDsaPrivateKey),
     /// Symmetric, HMAC, and other byte-oriented secret material.
     Secret(Vec<u8>),
     Opaque(Vec<u8>),
@@ -152,6 +153,7 @@ impl ObjectMaterial {
             Self::MontgomeryKey(key) => key.serialized().len(),
             Self::MlKemKey(_) => 64,
             Self::HybridKemKey(_) => 32,
+            Self::CompositeMlDsaKey(key) => key.construction().private_key_length(),
             Self::OtpAeadKey { key, .. } => key.len(),
         }
     }
@@ -172,6 +174,9 @@ impl PartialEq for ObjectMaterial {
             (Self::MlKemKey(a), Self::MlKemKey(b)) => {
                 a.parameter_set() == b.parameter_set()
                     && a.expanded_private_key() == b.expanded_private_key()
+            }
+            (Self::CompositeMlDsaKey(a), Self::CompositeMlDsaKey(b)) => {
+                a.construction() == b.construction() && a.serialized().ok() == b.serialized().ok()
             }
             (Self::HybridKemKey(a), Self::HybridKemKey(b)) => {
                 a.construction() == b.construction() && a.seed() == b.seed()
@@ -206,7 +211,8 @@ impl Zeroize for ObjectMaterial {
             Self::SigningKey(_)
             | Self::MontgomeryKey(_)
             | Self::MlKemKey(_)
-            | Self::HybridKemKey(_) => {}
+            | Self::HybridKemKey(_)
+            | Self::CompositeMlDsaKey(_) => {}
             Self::Secret(value) | Self::Opaque(value) | Self::Public(value) => value.zeroize(),
             Self::OtpAeadKey { nonce_id, key } => {
                 nonce_id.zeroize();
@@ -294,6 +300,11 @@ impl ObjectRecord {
                 StoredObjectMaterial::Secret(key.serialized().to_vec())
             }
             ObjectMaterial::HybridKemKey(key) => StoredObjectMaterial::Secret(key.seed().to_vec()),
+            ObjectMaterial::CompositeMlDsaKey(key) => StoredObjectMaterial::Secret(
+                key.serialized()
+                    .map_err(|_| DeviceError::InvalidData)?
+                    .to_vec(),
+            ),
             ObjectMaterial::Secret(value) => StoredObjectMaterial::Secret(value.clone()),
             ObjectMaterial::Opaque(value) => StoredObjectMaterial::Opaque(value.clone()),
             ObjectMaterial::Public(value) => StoredObjectMaterial::Public(value.clone()),
@@ -410,6 +421,14 @@ fn typed_private_material(info: &ObjectInfo, encoded: &[u8]) -> Result<ObjectMat
             parameters, encoded,
         )
         .map(ObjectMaterial::MlKemKey)
+        .map_err(|_| DeviceError::InvalidData);
+    }
+    if let Some(construction) = algorithm.composite_ml_dsa() {
+        return software_key_core::composite_ml_dsa::CompositeMlDsaPrivateKey::from_serialized(
+            construction,
+            encoded,
+        )
+        .map(ObjectMaterial::CompositeMlDsaKey)
         .map_err(|_| DeviceError::InvalidData);
     }
     if let Some(construction) = algorithm.hybrid_kem() {

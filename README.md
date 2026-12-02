@@ -506,3 +506,7 @@ Licensed under either the [MIT License](LICENSE-MIT) or the
 The [device storage model](docs/storage-capacity.md) defaults to the physical
 256-object and 1,024-page limits. USB and I2C workers accept
 `--unlimited-storage` for explicit opt-out.
+
+RFC 10073 Composite ML-DSA/ECDSA signatures are available in `firmware-full`
+through the [virtual extension protocol](docs/virtual-extensions.md), with
+combined keys, standard encodings, signing, persistence and attestation.

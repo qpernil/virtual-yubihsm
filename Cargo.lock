@@ -1239,6 +1239,7 @@ dependencies = [
  "primefield",
  "primeorder",
  "rsa",
+ "sec1",
  "sha1",
  "sha2",
  "sha3 0.11.0",

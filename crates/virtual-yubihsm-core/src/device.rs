@@ -246,6 +246,9 @@ impl Default for DeviceConfig {
                     Algorithm::HybridMlKem768P256,
                     Algorithm::HybridMlKem768X25519,
                     Algorithm::HybridMlKem1024P384,
+                    Algorithm::CompositeMlDsa44P256,
+                    Algorithm::CompositeMlDsa65P384,
+                    Algorithm::CompositeMlDsa87P384,
                 ])
                 .filter(|algorithm| algorithm.supported_by_firmware())
                 .map(|algorithm| algorithm as u8)
@@ -957,6 +960,9 @@ impl Device {
             CommandCode::SignEcdsa => self.sign_ecdsa(authorization, &request.data),
             CommandCode::SignEddsa => self.sign_eddsa(authorization, &request.data),
             CommandCode::SignMlDsa => self.sign_ml_dsa(authorization, &request.data),
+            CommandCode::SignCompositeMlDsa => {
+                self.sign_composite_ml_dsa(authorization, &request.data)
+            }
             CommandCode::EncapsulateMlKem => self.encapsulate_ml_kem(authorization, &request.data),
             CommandCode::DecapsulateMlKem => self.decapsulate_ml_kem(authorization, &request.data),
             CommandCode::EncapsulateHybridKem => {
@@ -1134,6 +1140,14 @@ impl Device {
             CommandCode::SignEddsa => {
                 let request = decode_request::<SignEddsaRequest>(data)?;
                 authorize(ObjectType::AsymmetricKey, request.id, Capability::SignEddsa)
+            }
+            CommandCode::SignCompositeMlDsa => {
+                let request = decode_request::<SignMlDsaRequest>(data)?;
+                authorize(
+                    ObjectType::AsymmetricKey,
+                    request.id,
+                    Capability::SignCompositeMlDsa,
+                )
             }
             CommandCode::SignMlDsa => {
                 let request = decode_request::<SignMlDsaRequest>(data)?;
@@ -1871,6 +1885,8 @@ impl Device {
             }
         } else if let ObjectMaterial::MlKemKey(key) = &object.material {
             output.extend_from_slice(&key.public_key());
+        } else if let ObjectMaterial::CompositeMlDsaKey(key) = &object.material {
+            output.extend_from_slice(&key.public_key());
         } else if let ObjectMaterial::HybridKemKey(key) = &object.material {
             output.extend_from_slice(&key.public_key().map_err(|_| DeviceError::InvalidData)?);
         } else if matches!(
@@ -2067,8 +2083,40 @@ impl Device {
             .map_err(|_| DeviceError::InvalidData)
     }
 
-    /// key-id (BE), hedge mode (0 deterministic, 1 required, 2 preferred),
-    /// context length (u8), context, message. Returns a raw FIPS 204 signature.
+    /// Sign a suite-specific PH(M) using the ML-DSA request layout.
+    fn sign_composite_ml_dsa(
+        &self,
+        authorization: SessionAuthorization,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        use software_key_core::post_quantum::MlDsaRandomization;
+        let request = decode_request::<SignMlDsaRequest>(data)?;
+        let object = self.asymmetric_object(authorization, request.id)?;
+        self.require_algorithm_enabled(object.info.algorithm)?;
+        let ObjectMaterial::CompositeMlDsaKey(key) = &object.material else {
+            return Err(DeviceError::InvalidData);
+        };
+        let expected = if key.construction()
+            == software_key_core::composite_ml_dsa::CompositeMlDsaConstruction::MlDsa44P256
+        {
+            1
+        } else {
+            3
+        };
+        if request.prehash.map(|hash| hash.id()) != Some(expected) {
+            return Err(DeviceError::InvalidData);
+        }
+        let mode = match request.mode {
+            0 => MlDsaRandomization::Deterministic,
+            1 => MlDsaRandomization::Randomized,
+            2 => MlDsaRandomization::HedgePreferred,
+            _ => return Err(DeviceError::InvalidData),
+        };
+        key.sign_prehashed(request.message, request.context, mode)
+            .map_err(|_| DeviceError::InvalidData)
+    }
+
+    /// Sign a message or digest and return a raw FIPS 204 signature.
     fn sign_ml_dsa(&self, authorization: SessionAuthorization, data: &[u8]) -> Result<Vec<u8>> {
         use software_key_core::post_quantum::MlDsaRandomization;
         let request = decode_request::<SignMlDsaRequest>(data)?;
@@ -3658,6 +3706,21 @@ fn asymmetric_key_material(
         .map_err(|_| DeviceError::InvalidData)?;
         return Ok(ObjectMaterial::MlKemKey(key));
     }
+    if let Some(construction) = algorithm.composite_ml_dsa() {
+        if generate && !supplied.is_empty() {
+            return Err(DeviceError::WrongLength);
+        }
+        let key = if generate {
+            software_key_core::composite_ml_dsa::CompositeMlDsaPrivateKey::generate(construction)
+        } else {
+            software_key_core::composite_ml_dsa::CompositeMlDsaPrivateKey::from_serialized(
+                construction,
+                supplied,
+            )
+        }
+        .map_err(|_| DeviceError::InvalidData)?;
+        return Ok(ObjectMaterial::CompositeMlDsaKey(key));
+    }
     if let Some(construction) = algorithm.hybrid_kem() {
         if generate && !supplied.is_empty() || !generate && supplied.len() != 32 {
             return Err(DeviceError::WrongLength);
@@ -3822,6 +3885,14 @@ fn rsa_modulus_length(object: &ObjectRecord) -> Result<usize> {
 }
 
 fn object_subject_public_key_info(object: &ObjectRecord) -> Result<SubjectPublicKeyInfoOwned> {
+    if let ObjectMaterial::CompositeMlDsaKey(key) = &object.material {
+        let encoded = software_key_core::composite_ml_dsa::public_key_info(
+            key.construction(),
+            &key.public_key(),
+        )
+        .map_err(|_| DeviceError::InvalidData)?;
+        return SubjectPublicKeyInfoOwned::from_der(&encoded).map_err(|_| DeviceError::InvalidData);
+    }
     if let ObjectMaterial::HybridKemKey(key) = &object.material {
         let oid = match key.construction() {
             software_key_core::hybrid_kem::HybridKemConstruction::MlKem768P256 => {
@@ -4111,6 +4182,9 @@ fn validate_wrapped_object(object: &ObjectRecord) -> Result<()> {
         }
         (ObjectType::AsymmetricKey, ObjectMaterial::MlKemKey(value)) => {
             algorithm.ml_kem() == Some(value.parameter_set())
+        }
+        (ObjectType::AsymmetricKey, ObjectMaterial::CompositeMlDsaKey(value)) => {
+            algorithm.composite_ml_dsa() == Some(value.construction())
         }
         (ObjectType::AsymmetricKey, ObjectMaterial::HybridKemKey(value)) => {
             algorithm.hybrid_kem() == Some(value.construction())
@@ -4658,6 +4732,123 @@ fn audit_key_ids(command: CommandCode, data: &[u8]) -> (u16, u16) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(feature = "firmware-full")]
+    fn composite_ml_dsa_generate_import_sign_attest_and_persist() {
+        use software_key_core::composite_ml_dsa::{CompositeMlDsaPrivateKey, verify};
+        let config = DeviceConfig::default();
+        let mut device = Device::factory_default(config.clone());
+        let admin = device.session_authorization(1).unwrap();
+        let caps = CapabilitySet::from_capabilities([
+            Capability::SignCompositeMlDsa,
+            Capability::SignMlDsa,
+        ]);
+        for (index, algorithm) in [
+            Algorithm::CompositeMlDsa44P256,
+            Algorithm::CompositeMlDsa65P384,
+            Algorithm::CompositeMlDsa87P384,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let suite = algorithm.composite_ml_dsa().unwrap();
+            let id = 100 + index as u16;
+            let generate = generate_asymmetric_key_request(id, 1, caps, algorithm as u8);
+            assert_eq!(
+                device.execute_inner(admin, &generate).data,
+                id.to_be_bytes()
+            );
+            let public_request =
+                Frame::new(CommandCode::GetPublicKey as u8, id.to_be_bytes()).unwrap();
+            let public = device.execute_inner(admin, &public_request);
+            assert_eq!(public.data.len(), 1 + suite.public_key_length());
+            let digest = suite.prehash().digest(b"composite HSM lifecycle");
+            let hash_id = if index == 0 { 1 } else { 3 };
+            let mut payload = id.to_be_bytes().to_vec();
+            payload.extend_from_slice(&[0, hash_id, 3]);
+            payload.extend_from_slice(b"ctx");
+            payload.extend_from_slice(&digest);
+            let sign = Frame::new(CommandCode::SignCompositeMlDsa as u8, payload.clone()).unwrap();
+            let signature = device.execute_inner(admin, &sign);
+            assert_eq!(
+                signature.command,
+                CommandCode::SignCompositeMlDsa as u8 | 0x80
+            );
+            verify(
+                suite,
+                &public.data[1..],
+                b"composite HSM lifecycle",
+                b"ctx",
+                &signature.data,
+            )
+            .unwrap();
+            assert_eq!(
+                device.execute_inner(
+                    admin,
+                    &Frame::new(CommandCode::SignMlDsa as u8, payload.clone()).unwrap()
+                ),
+                Frame::error(DeviceError::InvalidData)
+            );
+            payload[3] = if hash_id == 1 { 8 } else { 10 };
+            assert_eq!(
+                device.execute_inner(
+                    admin,
+                    &Frame::new(CommandCode::SignCompositeMlDsa as u8, payload).unwrap()
+                ),
+                Frame::error(DeviceError::InvalidData)
+            );
+            let attestation = Frame::new(
+                CommandCode::SignAttestationCertificate as u8,
+                [id.to_be_bytes(), 0u16.to_be_bytes()].concat(),
+            )
+            .unwrap();
+            let certificate =
+                x509_cert::Certificate::from_der(&device.execute_inner(admin, &attestation).data)
+                    .unwrap();
+            assert_eq!(
+                certificate
+                    .tbs_certificate()
+                    .subject_public_key_info()
+                    .algorithm
+                    .oid,
+                suite.oid()
+            );
+            let state = device.persistent_state().unwrap();
+            let mut restored = Device::from_persistent_state(config.clone(), &state).unwrap();
+            assert_eq!(restored.execute_inner(admin, &sign), signature);
+            let key = CompositeMlDsaPrivateKey::generate(suite).unwrap();
+            let import_id = id + 10;
+            let import = put_asymmetric_key_request(
+                import_id,
+                1,
+                caps,
+                algorithm,
+                &key.serialized().unwrap(),
+            );
+            assert_eq!(
+                restored.execute_inner(admin, &import).data,
+                import_id.to_be_bytes()
+            );
+            let public = restored.execute_inner(
+                admin,
+                &Frame::new(CommandCode::GetPublicKey as u8, import_id.to_be_bytes()).unwrap(),
+            );
+            assert_eq!(&public.data[1..], key.public_key());
+            let restricted =
+                generate_asymmetric_key_request(id + 20, 1, CapabilitySet::NONE, algorithm as u8);
+            assert_eq!(
+                restored.execute_inner(admin, &restricted).data,
+                (id + 20).to_be_bytes()
+            );
+            let mut denied = sign.clone();
+            denied.data[..2].copy_from_slice(&(id + 20).to_be_bytes());
+            assert_eq!(
+                restored.execute_inner(admin, &denied),
+                Frame::error(DeviceError::InsufficientPermissions)
+            );
+        }
+    }
+
     use super::*;
     use crate::secure_channel_crypto::{
         BLOCK_SIZE, cbc_decrypt, cbc_encrypt, cmac, encrypt_block, pad, scp03_kdf, unpad,
@@ -5097,6 +5288,9 @@ mod tests {
             Algorithm::MlKem512,
             Algorithm::MlKem768,
             Algorithm::MlKem1024,
+            Algorithm::CompositeMlDsa44P256,
+            Algorithm::CompositeMlDsa65P384,
+            Algorithm::CompositeMlDsa87P384,
         ] {
             assert_eq!(
                 algorithms.contains(&(algorithm as u8)),
@@ -5119,6 +5313,7 @@ mod tests {
             (CommandCode::DeriveEcdhKdf, firmware.prefixed_ecdh()),
             (CommandCode::SessionObject, firmware.session_objects()),
             (CommandCode::SignMlDsa, firmware.post_quantum()),
+            (CommandCode::SignCompositeMlDsa, firmware.post_quantum()),
             (CommandCode::EncapsulateMlKem, firmware.post_quantum()),
             (CommandCode::DecapsulateMlKem, firmware.post_quantum()),
         ] {
@@ -5138,6 +5333,7 @@ mod tests {
             (Capability::DeriveEcdhKdf, firmware.prefixed_ecdh()),
             (Capability::SessionObjects, firmware.session_objects()),
             (Capability::SignMlDsa, firmware.post_quantum()),
+            (Capability::SignCompositeMlDsa, firmware.post_quantum()),
             (Capability::EncapsulateMlKem, firmware.post_quantum()),
             (Capability::DecapsulateMlKem, firmware.post_quantum()),
         ] {
