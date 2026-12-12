@@ -15,7 +15,7 @@ YubiHSM implements the same values or command forms.
 | Ed448 | algorithm 58 | Existing asymmetric-key generate/import/public-key/`SignEddsa` commands | Existing generate, put, get-public-key and EdDSA-sign capabilities |
 | Protected volatile derivation objects | Capability `session-objects` (`0x39`) on the active Authentication Key | `SessionObject` (`0x0b`), one envelope containing generation, ECDH, composition, derivation, controlled reads, AES-CMAC verification, and deletion | `session-objects` on the authenticated session; persistent ECDH and AES sources additionally require their ordinary operation capability and domain visibility |
 | ML-DSA and ML-KEM | ML-DSA algorithms 59–61 and ML-KEM algorithms 62–64 | Existing asymmetric-key generation, seed import, public-key and object commands; `SignMlDsa` (`0x0d`), `EncapsulateMlKem` (`0x0e`), and `DecapsulateMlKem` (`0x0f`) | Existing generate/put/delete permissions plus `sign-ml-dsa` (`0x3a`), `encapsulate-ml-kem` (`0x3b`), or `decapsulate-ml-kem` (`0x3c`) on both the session and private-key object |
-| RFC 10073 composite signatures | algorithms 68–70 | Asymmetric generation, full composite private import and public retrieval; `SignCompositeMlDsa` (`0x12`) | `sign-composite-ml-dsa` (`0x3f`) on both session and private object |
+| RFC 10073 composite signatures | algorithms 68–71 | Asymmetric generation, full composite private import and public retrieval; `SignCompositeMlDsa` (`0x12`) | `sign-composite-ml-dsa` (`0x3f`) on both session and private object |
 | Concrete hybrid PQ/T KEMs | algorithms 65–67 | Existing asymmetric-key generation, 32-byte seed import, public-key and object commands; `EncapsulateHybridKem` (`0x10`) and `DecapsulateHybridKem` (`0x11`) | Existing generate/put/delete permissions plus `encapsulate-hybrid-kem` (`0x3d`) or `decapsulate-hybrid-kem` (`0x3e`) on both the session and private-key object |
 
 ## Command hierarchy
@@ -213,24 +213,26 @@ YubiHSM firmware.
 
 ### RFC 10073 composite ML-DSA signatures
 
-Algorithms 68, 69 and 70 identify `id-MLDSA44-ECDSA-P256-SHA256`,
-`id-MLDSA65-ECDSA-P384-SHA512` and `id-MLDSA87-ECDSA-P384-SHA512` respectively.
+Algorithms 68, 69, 70, and 71 identify `id-MLDSA44-ECDSA-P256-SHA256`,
+`id-MLDSA65-ECDSA-P384-SHA512`, `id-MLDSA87-ECDSA-P384-SHA512`, and
+`id-MLDSA44-Ed25519-SHA512` respectively.
 They are available only in `firmware-full`. The shared software-key-core
 implementation owns both independently generated private components; callers
 cannot select either component as a standalone key.
 
 Generation and import reuse the asymmetric-object commands. Import and
-persistence use the complete RFC private encoding: 32-byte ML-DSA seed followed
-by DER ECPrivateKey with its named curve present and its publicKey absent.
-These values and the reported object lengths are 83, 96 and 96 bytes. Public
-retrieval returns the algorithm byte followed by the combined public value,
-with lengths 1377, 2049 and 2689 bytes. Generated-key attestation uses standard
-composite SPKI OIDs `1.3.6.1.5.5.7.6.40`, `.46` and `.49`, with absent parameters.
+persistence store the 32-byte ML-DSA seed followed by DER ECPrivateKey with
+its named curve present and its publicKey absent, or by the 32-byte Ed25519
+seed. The respective private and object lengths are 83, 96, 96, and 64 bytes.
+Public retrieval returns the algorithm byte followed by the combined public
+value, with lengths 1377, 2049, 2689, and 1344 bytes. Generated-key attestation
+uses standard composite SPKI OIDs `1.3.6.1.5.5.7.6.40`, `.46`, `.49`, and `.39`,
+with absent parameters.
 
 `SignCompositeMlDsa` (`0x12`) requires capability `0x3f`. Its request layout is
 `key-id (u16 BE) | hedge-mode | prehash-id | context-length | context | PH(M)`.
 Hedging has the same 0/1/2 meanings as `SignMlDsa`. Algorithm 68 requires
-prehash `1` (SHA-256, 32 bytes); algorithms 69 and 70 require prehash `3`
+prehash `1` (SHA-256, 32 bytes). Algorithms 69–71 require prehash `3`
 (SHA-512, 64 bytes). Other prehash selections are rejected, even when their
 output length matches. Contexts are limited to 255 bytes. Malformed digest
 lengths return WrongLength; mismatched algorithms or suite hash selections
@@ -238,11 +240,10 @@ return InvalidData. Session/object authorization is checked before signing.
 
 The device builds the RFC prefix/label/context message representative and
 performs both private signatures inside the HSM. The response concatenates the
-fixed-width ML-DSA signature and DER ECDSA signature. Maximum lengths are 2492,
-3413 and 4731 bytes; actual ECDSA lengths vary. ML-DSA uses pure signing with
-the suite label as its FIPS context; this is distinct from HashML-DSA.
-ECDSA signing is deterministic. Verification requires both components and is
-performed by the consumer using the combined public value.
+fixed-width ML-DSA signature and the DER ECDSA signature or 64-byte Ed25519
+signature. Maximum lengths are 2492, 3413, 4731, and 2484 bytes. ML-DSA uses
+pure signing with the suite label as its FIPS context. The consumer verifies
+both components using the combined public value.
 
 Offline device tests cover generation, private import, public retrieval,
 combined signing, authorization, suite hash rejection, persistence and generated

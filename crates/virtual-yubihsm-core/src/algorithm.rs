@@ -75,6 +75,7 @@ pub enum Algorithm {
     CompositeMlDsa44P256 = 68,
     CompositeMlDsa65P384 = 69,
     CompositeMlDsa87P384 = 70,
+    CompositeMlDsa44Ed25519 = 71,
 }
 
 impl Algorithm {
@@ -137,7 +138,7 @@ impl Algorithm {
     ];
 
     pub const fn from_byte(value: u8) -> Option<Self> {
-        if value == 0 || value > Self::CompositeMlDsa87P384 as u8 {
+        if value == 0 || value > Self::CompositeMlDsa44Ed25519 as u8 {
             return None;
         }
         // SAFETY: every value in the inclusive range 1..=70 is represented.
@@ -161,6 +162,7 @@ impl Algorithm {
             | Self::CompositeMlDsa44P256
             | Self::CompositeMlDsa65P384
             | Self::CompositeMlDsa87P384
+            | Self::CompositeMlDsa44Ed25519
             | Self::HybridMlKem1024P384 => crate::FirmwareProfile::compiled().post_quantum(),
             _ => true,
         }
@@ -194,6 +196,7 @@ impl Algorithm {
             Self::CompositeMlDsa44P256 => Some(MlDsa44P256),
             Self::CompositeMlDsa65P384 => Some(MlDsa65P384),
             Self::CompositeMlDsa87P384 => Some(MlDsa87P384),
+            Self::CompositeMlDsa44Ed25519 => Some(MlDsa44Ed25519),
             _ => None,
         }
     }
@@ -231,6 +234,7 @@ impl Algorithm {
     pub const fn asymmetric_key_length(self) -> Option<usize> {
         match self {
             Self::CompositeMlDsa44P256 => Some(83),
+            Self::CompositeMlDsa44Ed25519 => Some(64),
             Self::CompositeMlDsa65P384 | Self::CompositeMlDsa87P384 => Some(96),
             Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => Some(32),
             Self::MlKem512 | Self::MlKem768 | Self::MlKem1024 => Some(64),
@@ -258,6 +262,7 @@ impl Algorithm {
     pub const fn asymmetric_object_length(self) -> Option<usize> {
         match self {
             Self::CompositeMlDsa44P256 => Some(83),
+            Self::CompositeMlDsa44Ed25519 => Some(64),
             Self::CompositeMlDsa65P384 | Self::CompositeMlDsa87P384 => Some(96),
             Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => Some(32),
             Self::MlKem512 | Self::MlKem768 | Self::MlKem1024 => Some(64),
@@ -332,7 +337,11 @@ mod tests {
             Algorithm::from_byte(70),
             Some(Algorithm::CompositeMlDsa87P384)
         );
-        assert_eq!(Algorithm::from_byte(71), None);
+        assert_eq!(
+            Algorithm::from_byte(71),
+            Some(Algorithm::CompositeMlDsa44Ed25519)
+        );
+        assert_eq!(Algorithm::from_byte(72), None);
     }
 
     #[test]

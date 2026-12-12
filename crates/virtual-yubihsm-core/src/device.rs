@@ -249,6 +249,7 @@ impl Default for DeviceConfig {
                     Algorithm::CompositeMlDsa44P256,
                     Algorithm::CompositeMlDsa65P384,
                     Algorithm::CompositeMlDsa87P384,
+                    Algorithm::CompositeMlDsa44Ed25519,
                 ])
                 .filter(|algorithm| algorithm.supported_by_firmware())
                 .map(|algorithm| algorithm as u8)
@@ -4747,6 +4748,7 @@ mod tests {
             Algorithm::CompositeMlDsa44P256,
             Algorithm::CompositeMlDsa65P384,
             Algorithm::CompositeMlDsa87P384,
+            Algorithm::CompositeMlDsa44Ed25519,
         ]
         .into_iter()
         .enumerate()
@@ -5291,6 +5293,7 @@ mod tests {
             Algorithm::CompositeMlDsa44P256,
             Algorithm::CompositeMlDsa65P384,
             Algorithm::CompositeMlDsa87P384,
+            Algorithm::CompositeMlDsa44Ed25519,
         ] {
             assert_eq!(
                 algorithms.contains(&(algorithm as u8)),
