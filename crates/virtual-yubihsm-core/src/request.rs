@@ -1021,6 +1021,28 @@ mod tests {
     use crate::{CapabilitySet, DeviceError, wire::decode};
 
     #[test]
+    fn frames_round_trip_and_request_fields_stay_in_bounds() {
+        for length in 0..=256 {
+            let bytes = (0..length)
+                .map(|n| (n * 37 + length) as u8)
+                .collect::<Vec<_>>();
+            let frame = crate::Frame::new(0x56, bytes.clone()).unwrap();
+            let encoded = frame.encode();
+            assert_eq!(crate::Frame::parse(&encoded).unwrap(), frame);
+            assert!(crate::Frame::parse(&encoded[..encoded.len() - 1]).is_err());
+            let _ = decode::<SetOptionRequest>(&bytes);
+            let _ = decode::<DeriveEcdhKdfRequest>(&bytes);
+            let _ = decode::<PutOpaqueRequest>(&bytes);
+            if let Ok(request) = decode::<super::SignEcdsaRequest>(&bytes) {
+                assert_eq!(request.id.to_be_bytes(), bytes[..2]);
+                assert_eq!(request.digest, &bytes[2..]);
+            } else {
+                assert!(length < 2);
+            }
+        }
+    }
+
+    #[test]
     fn object_request_decodes_header_and_borrows_material() {
         let mut encoded = Vec::new();
         encoded.extend_from_slice(&0x1234_u16.to_be_bytes());
