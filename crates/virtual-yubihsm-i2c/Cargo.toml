@@ -20,3 +20,6 @@ virtual-yubihsm-core = { path = "../virtual-yubihsm-core", default-features = fa
 [[bin]]
 name = "virtual-yubihsm-i2c"
 path = "src/main.rs"
+
+[lints]
+workspace = true

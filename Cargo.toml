@@ -54,3 +54,9 @@ inherits = "release"
 incremental = true
 codegen-units = 256
 lto = "off"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[lints]
+workspace = true

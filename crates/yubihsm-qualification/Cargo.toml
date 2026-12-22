@@ -30,3 +30,6 @@ native-hsmauth = ["dep:pcsc", "dep:yubihsm-auth-client"]
 [[bin]]
 name = "yubihsm-qualification"
 path = "src/main.rs"
+
+[lints]
+workspace = true

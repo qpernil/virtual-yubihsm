@@ -83,9 +83,10 @@ fn open_target(options: &Options) -> io::Result<File> {
     }
     // SAFETY: target owns this valid descriptor. Prevent further inheritance and
     // preserve existing flags while enabling the frontend's nonblocking I/O.
-    if unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
-        || unsafe { libc::fcntl(3, libc::F_SETFL, flags | O_NONBLOCK) } < 0
-    {
+    if unsafe {
+        libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            || libc::fcntl(3, libc::F_SETFL, flags | O_NONBLOCK) < 0
+    } {
         return Err(io::Error::last_os_error());
     }
     Ok(target)
@@ -233,11 +234,11 @@ fn install_signal_handlers() -> io::Result<()> {
     unsafe extern "C" fn stop(_signal: i32) {
         STOP_REQUESTED.store(true, Ordering::Relaxed);
     }
-    // SAFETY: stop has the C signal-handler ABI and only stores to an atomic.
-    if unsafe { libc::signal(libc::SIGINT, stop as *const () as usize) } == libc::SIG_ERR
-        || unsafe { libc::signal(libc::SIGTERM, stop as *const () as usize) } == libc::SIG_ERR
-    {
-        return Err(io::Error::last_os_error());
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: stop has the C signal-handler ABI and only stores to an atomic.
+        if unsafe { libc::signal(signal, stop as *const () as usize) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }

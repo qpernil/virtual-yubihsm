@@ -26,7 +26,7 @@ pub(crate) struct Controller {
 impl Controller {
     pub(crate) fn start(mut reconnect_lines: File) -> io::Result<Self> {
         let reconnect_pressed = Arc::new(AtomicBool::new(read_pressed(&reconnect_lines)?));
-        set_nonblocking(&reconnect_lines)?;
+        usb_gadget_worker::unix::set_nonblocking(&reconnect_lines)?;
         let (shutdown, receiver) = UnixDatagram::pair()?;
         let (reconnect_sender, reconnect) = UnixDatagram::pair()?;
         reconnect.set_nonblocking(true)?;
@@ -105,15 +105,9 @@ fn button_loop(
         },
     ];
     loop {
-        // SAFETY: poll_fds contains valid descriptors for the duration of poll.
-        let result = unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as _, -1) };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
+        let Some(_) = usb_gadget_worker::unix::poll(&mut poll_fds, -1)? else {
+            continue;
+        };
         if poll_fds[1].revents & libc::POLLIN != 0 {
             return Ok(());
         }
@@ -196,17 +190,4 @@ fn read_pressed(lines: &File) -> io::Result<bool> {
     values
         .get(0)
         .ok_or_else(|| io::Error::other("reconnect-button level was not returned"))
-}
-
-fn set_nonblocking(file: &File) -> io::Result<()> {
-    // SAFETY: fcntl operates on a valid inherited descriptor.
-    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor remains valid and F_SETFL accepts these flags.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }

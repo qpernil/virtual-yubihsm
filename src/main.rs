@@ -16,13 +16,10 @@ mod usb_identity;
 #[cfg(any(unix, test))]
 mod worker_protocol;
 
-#[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, io, time::Duration};
-use virtual_yubihsm_core::PersistenceMode;
-
 #[cfg(unix)]
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+use usb_gadget_worker::unix::{STOP_REQUESTED, install_worker_signal_handlers};
+use virtual_yubihsm_core::PersistenceMode;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DisplayKind {
@@ -67,7 +64,7 @@ fn run() -> io::Result<()> {
 
     #[cfg(unix)]
     {
-        install_signal_handlers()?;
+        install_worker_signal_handlers()?;
         functionfs::run_worker(
             options.serial,
             options.display,
@@ -164,20 +161,6 @@ fn parse_persistence(value: &str) -> io::Result<PersistenceMode> {
             format!("invalid persistence mode {value:?}; use batched or immediate"),
         )),
     }
-}
-
-#[cfg(unix)]
-fn install_signal_handlers() -> io::Result<()> {
-    unsafe extern "C" fn stop(_signal: i32) {
-        STOP_REQUESTED.store(true, Ordering::Relaxed);
-    }
-    // SAFETY: stop has the C signal-handler ABI and only stores to an atomic.
-    if unsafe { libc::signal(libc::SIGINT, stop as *const () as usize) } == libc::SIG_ERR
-        || unsafe { libc::signal(libc::SIGTERM, stop as *const () as usize) } == libc::SIG_ERR
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
