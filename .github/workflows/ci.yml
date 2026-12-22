@@ -77,6 +77,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libpcsclite-dev pkg-config
 
+      - name: Install cargo-deny
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: Check workspace advisories and licenses
+        if: runner.os == 'Linux'
+        run: cargo deny --workspace --locked check advisories licenses
       - name: Run tests
         run: cargo test --locked --workspace --all-features
 
