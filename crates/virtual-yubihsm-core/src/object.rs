@@ -107,7 +107,7 @@ impl ObjectInfo {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, Zeroize, ZeroizeOnDrop)]
 pub enum AuthenticationKeyMaterial {
     /// K-ENC followed by K-MAC.
     Symmetric(Vec<u8>),
@@ -115,7 +115,15 @@ pub enum AuthenticationKeyMaterial {
     Asymmetric(Vec<u8>),
 }
 
-#[derive(Clone, Debug)]
+impl std::fmt::Debug for AuthenticationKeyMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthenticationKeyMaterial")
+            .field("kind", &std::mem::discriminant(self))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub enum ObjectMaterial {
     Authentication(AuthenticationKeyMaterial),
     /// Parsed, validated, and precomputed private signing key used at runtime.
@@ -133,6 +141,14 @@ pub enum ObjectMaterial {
         nonce_id: [u8; 4],
         key: Vec<u8>,
     },
+}
+
+impl std::fmt::Debug for ObjectMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectMaterial")
+            .field("kind", &std::mem::discriminant(self))
+            .finish_non_exhaustive()
+    }
 }
 
 impl ObjectMaterial {
@@ -244,13 +260,21 @@ pub(crate) struct StoredObjectRecord {
     pub(crate) material: StoredObjectMaterial,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, Zeroize, ZeroizeOnDrop)]
 pub(crate) enum StoredObjectMaterial {
     Authentication(AuthenticationKeyMaterial),
     Secret(Vec<u8>),
     Opaque(Vec<u8>),
     Public(Vec<u8>),
     OtpAeadKey { nonce_id: [u8; 4], key: Vec<u8> },
+}
+
+impl std::fmt::Debug for StoredObjectMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredObjectMaterial")
+            .field("kind", &std::mem::discriminant(self))
+            .finish_non_exhaustive()
+    }
 }
 
 impl StoredObjectMaterial {
@@ -504,4 +528,17 @@ fn left_pad(value: &[u8], length: usize) -> Result<Vec<u8>> {
     let mut padded = vec![0; length];
     padded[length - value.len()..].copy_from_slice(value);
     Ok(padded)
+}
+
+#[test]
+fn debug_redacts_runtime_and_stored_secrets() {
+    let secret = vec![213; 32];
+    let auth = AuthenticationKeyMaterial::Symmetric(secret.clone());
+    let runtime = ObjectMaterial::Secret(secret.clone());
+    let stored = StoredObjectMaterial::Secret(secret);
+    for value in [&auth as &dyn std::fmt::Debug, &runtime, &stored] {
+        for text in [format!("{value:?}"), format!("{value:#?}")] {
+            assert!(!text.contains("213"));
+        }
+    }
 }

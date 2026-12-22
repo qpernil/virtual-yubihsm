@@ -141,7 +141,7 @@ struct AuditState {
     unlogged_authentication: u16,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct PersistentState {
     schema: String,
     version: u16,
@@ -259,7 +259,6 @@ impl Default for DeviceConfig {
     }
 }
 
-#[derive(Debug)]
 pub struct Device {
     config: DeviceConfig,
     objects: BTreeMap<ObjectKey, ObjectRecord>,
@@ -270,6 +269,16 @@ pub struct Device {
     options: DeviceOptions,
     audit: AuditState,
     persistent_change: bool,
+}
+
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Device")
+            .field("serial", &self.config.serial)
+            .field("objects", &self.objects.len())
+            .field("sessions", &self.sessions.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Device {
@@ -5877,6 +5886,35 @@ mod tests {
         )
         .unwrap();
         assert!(device.execute_inner(restricted, &list).data.is_empty());
+    }
+
+    #[test]
+    fn debug_limits_device_and_session_output_to_public_metadata() {
+        let mut device = Device::factory_default(DeviceConfig::default());
+        let (secure, _, _) = SecureSession::begin_symmetric(
+            1,
+            &[213; 32],
+            &[1; CHALLENGE_LENGTH],
+            [2; CHALLENGE_LENGTH],
+        )
+        .unwrap();
+        let entry = SessionEntry {
+            authorization: device.session_authorization(1).unwrap(),
+            secure,
+            expected_host_cryptogram: Some([213; 8]),
+            authenticated: false,
+            last_activity: Instant::now(),
+            objects: SessionObjects::default(),
+        };
+        device.sessions.insert(1, entry);
+        let entry = &device.sessions[&1];
+        for value in [&device as &dyn std::fmt::Debug, entry, &entry.secure] {
+            for text in [format!("{value:?}"), format!("{value:#?}")] {
+                assert!(
+                    !text.contains("213") && !text.contains("s_enc") && !text.contains("s_mac")
+                );
+            }
+        }
     }
 
     #[test]

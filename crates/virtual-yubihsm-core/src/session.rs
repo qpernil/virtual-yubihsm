@@ -39,7 +39,6 @@ pub(crate) fn secure_response_fits(response: &Frame) -> bool {
     secure_response_data_fits(response.data.len())
 }
 
-#[derive(Debug)]
 pub(crate) struct SessionEntry {
     pub(crate) authorization: SessionAuthorization,
     pub(crate) secure: SecureSession,
@@ -49,7 +48,15 @@ pub(crate) struct SessionEntry {
     pub(crate) objects: crate::session_object::SessionObjects,
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for SessionEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionEntry")
+            .field("authenticated", &self.authenticated)
+            .field("secure", &self.secure)
+            .finish_non_exhaustive()
+    }
+}
+
 pub(crate) struct SecureSession {
     sid: u8,
     s_enc: Zeroizing<[u8; BLOCK_SIZE]>,
@@ -57,6 +64,14 @@ pub(crate) struct SecureSession {
     s_rmac: Zeroizing<[u8; BLOCK_SIZE]>,
     counter: [u8; BLOCK_SIZE],
     mac_chaining_value: [u8; BLOCK_SIZE],
+}
+
+impl std::fmt::Debug for SecureSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecureSession")
+            .field("sid", &self.sid)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SecureSession {
