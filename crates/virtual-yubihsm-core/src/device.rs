@@ -2069,7 +2069,7 @@ impl Device {
 
     fn sign_ecdsa(&self, authorization: SessionAuthorization, data: &[u8]) -> Result<Vec<u8>> {
         let request = decode_request::<SignEcdsaRequest>(data)?;
-        if request.digest.is_empty() {
+        if !matches!(request.digest.len(), 20 | 28 | 32 | 48 | 64 | 66) {
             return Err(DeviceError::WrongLength);
         }
         let object = self.asymmetric_object(authorization, request.id)?;
@@ -2078,6 +2078,9 @@ impl Device {
             return Err(DeviceError::InvalidData);
         }
         let curve = algorithm.ec_curve().ok_or(DeviceError::InvalidData)?;
+        if request.digest.len() > curve.field_bytes() {
+            return Err(DeviceError::WrongLength);
+        }
         signing_key(object)?
             .sign_prehash(algorithm, request.digest)
             .and_then(|signature| signature.to_ecdsa_der(curve))
@@ -6095,6 +6098,36 @@ mod tests {
     }
 
     #[test]
+    fn sign_ecdsa_rejects_oversized_digests_for_each_curve() {
+        for (algorithm, length) in [
+            (Algorithm::EcP224, 32),
+            (Algorithm::EcP256, 48),
+            (Algorithm::EcP384, 64),
+            (Algorithm::EcP521, 67),
+            (Algorithm::EcK256, 48),
+            (Algorithm::EcBrainpoolP256, 48),
+            (Algorithm::EcBrainpoolP384, 64),
+            (Algorithm::EcBrainpoolP512, 66),
+        ] {
+            let mut device = Device::factory_default(DeviceConfig::default());
+            let admin = device.session_authorization(1).unwrap();
+            let capabilities = CapabilitySet::from_capabilities([Capability::SignEcdsa]);
+            let generate = generate_asymmetric_key_request(42, 2, capabilities, algorithm as u8);
+            assert_eq!(
+                device.execute_inner(admin, &generate).data,
+                42_u16.to_be_bytes()
+            );
+            let data = [42_u16.to_be_bytes().as_slice(), &vec![0; length]].concat();
+            let sign = Frame::new(CommandCode::SignEcdsa as u8, data).unwrap();
+            assert_eq!(
+                device.execute_inner(admin, &sign),
+                Frame::error(DeviceError::WrongLength),
+                "{algorithm:?}"
+            );
+        }
+    }
+
+    #[test]
     fn shared_software_key_core_backs_asymmetric_generation_and_signing() {
         let mut device = Device::factory_default(DeviceConfig::default());
         let admin = device.session_authorization(1).unwrap();
@@ -6125,6 +6158,13 @@ mod tests {
             [42_u16.to_be_bytes().as_slice(), digest.as_slice()].concat(),
         )
         .unwrap();
+        for length in [0, 31, 33, 48, 64, 66, 67] {
+            let data = [42_u16.to_be_bytes().as_slice(), &vec![0; length]].concat();
+            assert_eq!(
+                device.sign_ecdsa(admin, &data),
+                Err(DeviceError::WrongLength)
+            );
+        }
         let signature = device.execute_inner(admin, &sign);
         assert_eq!(signature.data.first(), Some(&0x30));
         let raw_signature =

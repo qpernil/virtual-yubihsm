@@ -198,6 +198,14 @@ authorization boundary without claiming physical tamper resistance. See
 
 ## Supported protocol
 
+`SIGN ECDSA` accepts 20, 28, 32, 48, 64 or 66 bytes, limited by the key's
+field width. Send SHA-512 as 64 bytes without left padding. For keys in
+`STATE_DIRECTORY/yubihsm-<serial>.cbor`, check every signer and replica
+against [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662.html).
+If an affected build may have signed a prehash of at least 66 bytes
+deterministically with a P-521 key, stop all signers using that key. Upgrade,
+generate a replacement and revoke the old credential before resuming.
+
 - wire frame parsing and documented device errors;
 - device information, storage information, pseudo-random, reset, close and
   session management;
