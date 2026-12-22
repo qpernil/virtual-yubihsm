@@ -436,8 +436,10 @@ selects the 128x64 SH1106 monochrome OLED over SPI, and
 drives the same image over `/dev/i2c-1`. The I2C profile works with an
 I2C-native SH1106 or the Pi 3B `virtual-display --display=sh1106` SDL target;
 the target's GPIO26 output controls USB eject/reinsertion. Replace the worker
-command and account in the chosen profile with deployment-specific absolute
-values. The worker includes both native asset sets and selects one with
+command with the installed path, for example
+`/opt/usb-gadget-supervisor/virtual-yubihsm-worker`, and select the local
+unprivileged account. The service hides home directories. Profile and worker
+parents must be root-owned without symlinks or group/other write access. The worker includes both native asset sets and selects one with
 `--display`; it performs no image conversion at runtime. The profiles' named
 display and KEY3 resources intentionally match the corresponding
 `virtual-yubikey` profiles so either worker can use the same wiring.

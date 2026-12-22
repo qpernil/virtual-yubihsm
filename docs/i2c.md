@@ -205,19 +205,22 @@ connector with Ctrl-C after testing.
 
 Install the current supervisor following its
 [build and installation recipe](https://github.com/qpernil/usb-gadget-supervisor#build).
-Build the HSM source locally and point the profile at
-`target/release/virtual-yubihsm-i2c`. Only `i2c-target-1` and `i2c-target-2`
-use the checksummed `prebuilt/aarch64/virtual-yubihsm-i2c` instead.
+Install the HSM executable under root-owned parents without symlinks or
+group/other write access. On `i2c-target-1` and `i2c-target-2`, skip the
+Cargo build and use the checksummed `prebuilt/aarch64/virtual-yubihsm-i2c`
+as the install source.
 
 ```sh
 cargo build --release --locked -p virtual-yubihsm-i2c
+sudo install -o root -g root -m 0755 target/release/virtual-yubihsm-i2c \
+  /opt/usb-gadget-supervisor/virtual-yubihsm-i2c
 cp profiles/virtual-yubihsm-i2c.toml /tmp/virtual-yubihsm-i2c.toml
 editor /tmp/virtual-yubihsm-i2c.toml
 sudo install -o root -g root -m 0644 /tmp/virtual-yubihsm-i2c.toml \
   /opt/usb-gadget-supervisor/profiles/virtual-yubihsm-i2c.toml
 ```
 
-Set `worker.command` to the absolute path of the built HSM. The supplied
+Set `worker.command` to `/opt/usb-gadget-supervisor/virtual-yubihsm-i2c`. The supplied
 [profile](../profiles/virtual-yubihsm-i2c.toml) uses the existing `worker` account,
 serial `24000001`, and state under `/var/lib/virtual-yubihsm-i2c`. Adjust the
 account if needed. No new service account or device group is required.
