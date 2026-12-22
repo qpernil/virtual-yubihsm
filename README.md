@@ -345,7 +345,9 @@ factory object and option state.
 ## Worker lifecycle
 
 `virtual-yubihsm-worker` is the project worker, not a second adapter process.
-It receives the supervisor control channel on file descriptor 3, publishes its
+The shared `usb_gadget_worker::control` receiver owns all incoming descriptors
+before validating the record, so rejection closes them even on truncation.
+The worker receives the supervisor control channel on file descriptor 3, publishes its
 USB personality, receives the FunctionFS bulk endpoint descriptors, and passes
 each complete YubiHSM transfer to `virtual-yubihsm-core`. It clears volatile
 sessions on bind, unbind and disable events, stalls unsupported control
