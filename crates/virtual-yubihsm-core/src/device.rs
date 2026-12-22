@@ -2816,6 +2816,7 @@ impl Device {
             &request.wrapped[1..1 + AES_CCM_NONCE_SIZE],
             &request.wrapped[1 + AES_CCM_NONCE_SIZE..],
         )
+        .map(|mut clear| std::mem::take(&mut *clear))
         .map_err(|_| DeviceError::InvalidData)
     }
 
@@ -3032,7 +3033,6 @@ impl Device {
                 signing_key(wrap_key)?
                     .decrypt_rsa_pkcs1v15(request.wrapped_and_label)
                     .map_err(|_| DeviceError::InvalidData)?
-                    .to_vec()
             } else {
                 let label_digest_length = rsa_oaep_hash(request.oaep_hash)?.output_length();
                 let mgf_hash = rsa_mgf_hash(request.mgf_hash)?;
@@ -3191,7 +3191,7 @@ impl Device {
         let result = if encrypt {
             encrypt_aes_cbc(key, iv, input)
         } else {
-            decrypt_aes_cbc(key, iv, input)
+            decrypt_aes_cbc(key, iv, input).map(|mut clear| std::mem::take(&mut *clear))
         };
         result.map_err(|_| DeviceError::InvalidData)
     }
@@ -4030,7 +4030,7 @@ fn otp_aead_encrypt(object: &ObjectRecord, credential: &[u8]) -> Result<Vec<u8>>
     Ok([&nonce[4..10], encrypted.as_slice()].concat())
 }
 
-fn otp_aead_decrypt(object: &ObjectRecord, aead: &[u8]) -> Result<Vec<u8>> {
+fn otp_aead_decrypt(object: &ObjectRecord, aead: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     if aead.len() != 36 {
         return Err(DeviceError::WrongLength);
     }
@@ -4509,7 +4509,7 @@ fn rsa_aes_unwrap(
     modulus_length: usize,
     label_digest: &[u8],
     mgf_hash: RsaHashAlgorithm,
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     if wrapped.len() <= modulus_length {
         return Err(DeviceError::WrongLength);
     }

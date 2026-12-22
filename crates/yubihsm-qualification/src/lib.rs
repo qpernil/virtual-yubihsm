@@ -9,7 +9,7 @@ use p256::{ecdh::diffie_hellman, elliptic_curve::sec1::ToSec1Point};
 use software_key_core::{
     digest::{HashAlgorithm, hmac},
     secure_channel::{
-        pad_iso7816, scp03_cryptogram, scp03_key, unpad_iso7816, x963_kdf_sha256,
+        pad_iso7816, scp03_cryptogram, scp03_key, unpad_iso7816_secret, x963_kdf_sha256,
         yubico_password_kdf,
     },
     software_key_agreement::{MontgomeryCurve, SoftwareMontgomeryKey},
@@ -2641,7 +2641,7 @@ impl SymmetricSession {
         )?;
         let clear = decrypt_aes_cbc(&self.s_enc, &iv, &outer.data[1..payload_length])
             .map_err(|error| format!("session response decryption failed: {error:?}"))?;
-        let clear = unpad_iso7816(clear)
+        let clear = unpad_iso7816_secret(clear)
             .map_err(|error| format!("session response padding failed: {error:?}"))?;
         let response = Frame::parse(&clear)
             .map_err(|error| format!("invalid inner response frame: {error}"))?;
