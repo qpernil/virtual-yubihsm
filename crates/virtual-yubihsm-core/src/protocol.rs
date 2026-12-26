@@ -14,7 +14,7 @@ pub enum CommandCode {
     SessionObject = 0x0b,
     /// Virtual-device extension for atomic prefixed ECDH key derivation.
     DeriveEcdhKdf = 0x0c,
-    /// Virtual ML-DSA signing.
+    /// Virtual ML-DSA signing of a 64-byte external μ.
     SignMlDsa = 0x0d,
     /// Virtual ML-KEM encapsulation.
     EncapsulateMlKem = 0x0e,
@@ -24,7 +24,7 @@ pub enum CommandCode {
     EncapsulateHybridKem = 0x10,
     /// Virtual concrete hybrid PQ/T KEM decapsulation.
     DecapsulateHybridKem = 0x11,
-    /// RFC 10073 composite signing, using the SignMlDsa request layout with suite-fixed PH(M).
+    /// RFC 10073 composite signing with suite-fixed PH(M) and context.
     SignCompositeMlDsa = 0x12,
     CloseSession = 0x40,
     GetStorageInfo = 0x41,

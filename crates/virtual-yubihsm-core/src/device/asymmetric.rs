@@ -433,8 +433,7 @@ impl Device {
         authorization: SessionAuthorization,
         data: &[u8],
     ) -> Result<Vec<u8>> {
-        use software_key_core::post_quantum::MlDsaRandomization;
-        let request = decode_request::<SignMlDsaRequest>(data)?;
+        let request = decode_request::<SignCompositeMlDsaRequest>(data)?;
         let object = self.asymmetric_object(authorization, request.id)?;
         self.require_algorithm_enabled(object.info.algorithm)?;
         let ObjectMaterial::CompositeMlDsaKey(key) = &object.material else {
@@ -447,43 +446,27 @@ impl Device {
         } else {
             3
         };
-        if request.prehash.map(|hash| hash.id()) != Some(expected) {
+        if request.hash_id != expected {
             return Err(DeviceError::InvalidData);
         }
-        let mode = match request.mode {
-            0 => MlDsaRandomization::Deterministic,
-            1 => MlDsaRandomization::Randomized,
-            2 => MlDsaRandomization::HedgePreferred,
-            _ => return Err(DeviceError::InvalidData),
-        };
-        key.sign_prehashed(request.message, request.context, mode)
+        key.sign_prehashed(request.digest, request.context, request.mode)
             .map_err(|_| DeviceError::InvalidData)
     }
 
-    /// Sign a message or digest and return a raw FIPS 204 signature.
+    /// Sign a caller-computed μ and return a raw FIPS 204 signature.
     pub(super) fn sign_ml_dsa(
         &self,
         authorization: SessionAuthorization,
         data: &[u8],
     ) -> Result<Vec<u8>> {
-        use software_key_core::post_quantum::MlDsaRandomization;
         let request = decode_request::<SignMlDsaRequest>(data)?;
         let object = self.asymmetric_object(authorization, request.id)?;
         self.require_algorithm_enabled(object.info.algorithm)?;
-        let mode = match request.mode {
-            0 => MlDsaRandomization::Deterministic,
-            1 => MlDsaRandomization::Randomized,
-            2 => MlDsaRandomization::HedgePreferred,
-            _ => return Err(DeviceError::InvalidData),
-        };
         let SoftwareSigningKey::MlDsa(key) = signing_key(object)? else {
             return Err(DeviceError::InvalidData);
         };
-        match request.prehash {
-            Some(hash) => key.sign_prehash(request.message, request.context, hash, mode),
-            None => key.sign(request.message, request.context, mode),
-        }
-        .map_err(|_| DeviceError::InvalidData)
+        key.sign_external_mu_with_randomization(request.mu, request.mode)
+            .map_err(|_| DeviceError::InvalidData)
     }
 
     /// key-id (BE). Returns ciphertext followed by the 32-byte shared secret.

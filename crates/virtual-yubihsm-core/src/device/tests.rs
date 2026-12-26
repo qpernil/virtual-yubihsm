@@ -52,10 +52,12 @@ fn composite_ml_dsa_generate_import_sign_attest_and_persist() {
             &signature.data,
         )
         .unwrap();
+        // A well-formed standalone request cannot sign with a composite key.
+        let standalone = [id.to_be_bytes().as_slice(), &[0], &[0; 64]].concat();
         assert_eq!(
             device.execute_inner(
                 admin,
-                &Frame::new(CommandCode::SignMlDsa as u8, payload.clone()).unwrap()
+                &Frame::new(CommandCode::SignMlDsa as u8, standalone).unwrap()
             ),
             Frame::error(DeviceError::InvalidData)
         );

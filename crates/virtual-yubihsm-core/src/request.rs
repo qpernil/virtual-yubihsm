@@ -3,7 +3,10 @@ use crate::{
     session_object::SessionObjectKind,
     wire::{Decode, Reader},
 };
-use software_key_core::counter_kdf::{CounterKdfField, IntegerFormat, LengthMethod};
+use software_key_core::{
+    counter_kdf::{CounterKdfField, IntegerFormat, LengthMethod},
+    post_quantum::MlDsaRandomization,
+};
 
 macro_rules! empty_requests {
     ($($name:ident),+ $(,)?) => {$(
@@ -438,37 +441,56 @@ impl<'a> Decode<'a> for SignPssRequest<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SignMlDsaRequest<'a> {
-    pub(crate) prehash: Option<software_key_core::post_quantum::MlDsaPrehash>,
     pub(crate) id: u16,
-    pub(crate) mode: u8,
-    pub(crate) context: &'a [u8],
-    pub(crate) message: &'a [u8],
+    pub(crate) mode: MlDsaRandomization,
+    pub(crate) mu: &'a [u8; 64],
+}
+
+fn read_hedge_mode(reader: &mut Reader<'_>) -> Result<MlDsaRandomization> {
+    match reader.read_u8()? {
+        0 => Ok(MlDsaRandomization::Deterministic),
+        1 => Ok(MlDsaRandomization::Randomized),
+        2 => Ok(MlDsaRandomization::HedgePreferred),
+        _ => Err(DeviceError::InvalidData),
+    }
 }
 
 impl<'a> Decode<'a> for SignMlDsaRequest<'a> {
     fn decode(reader: &mut Reader<'a>) -> Result<Self> {
+        Ok(Self {
+            id: reader.read_u16()?,
+            mode: read_hedge_mode(reader)?,
+            mu: reader.read_array()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SignCompositeMlDsaRequest<'a> {
+    pub(crate) id: u16,
+    pub(crate) mode: MlDsaRandomization,
+    pub(crate) hash_id: u8,
+    pub(crate) context: &'a [u8],
+    pub(crate) digest: &'a [u8],
+}
+
+impl<'a> Decode<'a> for SignCompositeMlDsaRequest<'a> {
+    fn decode(reader: &mut Reader<'a>) -> Result<Self> {
         let id = reader.read_u16()?;
-        let mode = reader.read_u8()?;
-        let hash = reader.read_u8()?;
-        let prehash = if hash == 0 {
-            None
-        } else {
-            Some(
-                software_key_core::post_quantum::MlDsaPrehash::from_id(hash)
-                    .ok_or(DeviceError::InvalidData)?,
-            )
-        };
+        let mode = read_hedge_mode(reader)?;
+        let hash_id = reader.read_u8()?;
         let context = reader.read_u8_sized_slice()?;
-        let message = reader.read_remainder();
-        if prehash.is_some_and(|hash| message.len() != hash.digest_length()) {
-            return Err(DeviceError::WrongLength);
-        }
+        let digest: &[u8] = match hash_id {
+            1 => reader.read_array::<32>()?,
+            3 => reader.read_array::<64>()?,
+            _ => return Err(DeviceError::InvalidData),
+        };
         Ok(Self {
             id,
             mode,
-            prehash,
+            hash_id,
             context,
-            message,
+            digest,
         })
     }
 }

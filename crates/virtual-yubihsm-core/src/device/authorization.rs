@@ -71,7 +71,7 @@ impl Device {
                 authorize(ObjectType::AsymmetricKey, request.id, Capability::SignEddsa)
             }
             CommandCode::SignCompositeMlDsa => {
-                let request = decode_request::<SignMlDsaRequest>(data)?;
+                let request = decode_request::<SignCompositeMlDsaRequest>(data)?;
                 authorize(
                     ObjectType::AsymmetricKey,
                     request.id,

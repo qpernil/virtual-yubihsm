@@ -145,30 +145,27 @@ encoding. Object metadata records the logical seed length regardless of the
 stored representation, while private material stays
 inside the HSM object and secure session.
 
-`SignMlDsa` (`0x0d`) has this request body:
+`SignMlDsa` (`0x0d`) accepts exactly 67 bytes.
 
 ```text
 key id          u16, big endian
 hedge mode      u8   (0 deterministic, 1 randomized required, 2 randomized preferred)
-prehash         u8   (0 pure; otherwise NIST hash OID final arc)
-context length  u8
-context         context length bytes
-input           remaining bytes (message for pure; digest for prehash)
+μ               64 bytes, FIPS 204 message representative
 ```
 
-`0` selects pure ML-DSA. Prehash identifiers use the final arc of the NIST hash OID: `1` SHA-256, `2` SHA-384, `3` SHA-512, `4` SHA-224, `7` SHA3-224, `8` SHA3-256, `9` SHA3-384, `10` SHA3-512, `11` SHAKE128 (32 bytes), and `12` SHAKE256 (64 bytes). Other values are rejected.
+The caller computes μ using the key's raw public encoding, domain separator
+and context. For pure ML-DSA it streams the original message. For HashML-DSA
+it includes the hash OID and the exact-length digest. Both paths use the
+[shared implementation](https://github.com/qpernil/software-key-core).
+The HSM receives only μ as signing input and cannot independently check these
+bindings. It enforces authorization, selects the private key and supplies any
+signing randomness. Only mode 2 permits deterministic fallback on RNG failure.
+An invalid mode returns InvalidData. Truncated or trailing data returns WrongLength.
 
-Hashing is performed by the caller. The device validates the digest length and constructs the FIPS 204 HashML-DSA domain separator, context, and hash OID before signing. Input length is implicit in the request remainder. All clients must use the explicit prehash field, including pure requests.
-
-The PKCS #11 module supports both client-prehashed generic `CKM_HASH_ML_DSA`
-and hash-specific mechanisms which hash message parts on the host. They share
-this request format. The shared-core [published KAT suite](https://github.com/qpernil/software-key-core/blob/main/docs/known-answer-tests.md)
-checks FIPS 203/204 across all parameter sets; pkcs11rs provider tests cover
-single-part/multipart calls through the virtual YubiHSM secure channel.
-
-Its response is the raw FIPS 204 signature. The context is limited to 255
-bytes by the one-byte length and FIPS 204. ML-DSA-87 signatures are 4,627 bytes,
-so a secure response crosses the former 3,136-byte transport ceiling.
+The response is the raw FIPS 204 signature. The largest signature,
+ML-DSA-87, occupies 4,627 bytes. Use matching client and device builds for
+this private protocol. The PKCS #11 matrix exercises single-part and
+multipart requests through the authenticated secure channel.
 
 `EncapsulateMlKem` (`0x0e`) takes exactly the big-endian key ID. Its response is
 the parameter-set ciphertext followed by the 32-byte shared secret.
@@ -238,7 +235,9 @@ output length matches. Contexts are limited to 255 bytes. Malformed digest
 lengths return WrongLength; mismatched algorithms or suite hash selections
 return InvalidData. Session/object authorization is checked before signing.
 
-The device builds the RFC prefix/label/context message representative and
+The caller streams the original message into PH(M). Both signature components
+need the RFC input derived from PH(M) and the context, so a standalone μ
+cannot replace that digest. The device builds the shared RFC representative and
 performs both private signatures inside the HSM. The response concatenates the
 fixed-width ML-DSA signature and the DER ECDSA signature or 64-byte Ed25519
 signature. Maximum lengths are 2492, 3413, 4731, and 2484 bytes. ML-DSA uses

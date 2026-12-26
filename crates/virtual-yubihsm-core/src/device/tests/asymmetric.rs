@@ -130,14 +130,23 @@ fn post_quantum_commands_sign_encapsulate_and_survive_persistence() {
     assert_eq!(public_dsa.data[0], Algorithm::MlDsa87 as u8);
     let context = b"virtual-yubihsm";
     let message = b"signature larger than the former transport ceiling";
-    let sign_data = [
-        DSA_ID.to_be_bytes().as_slice(),
-        &[0, 0, context.len() as u8],
-        context,
-        message,
-    ]
-    .concat();
+    let set = MlDsaParameterSet::MlDsa87;
+    let mut state = set.message_mu(&public_dsa.data[1..], context).unwrap();
+    state.update(message);
+    let mu = state.finalize();
+    let sign_data = [DSA_ID.to_be_bytes().as_slice(), &[0], &mu].concat();
     let sign = Frame::new(CommandCode::SignMlDsa as u8, sign_data.clone()).unwrap();
+    for (mode, length, error) in [
+        (3, 67, DeviceError::InvalidData),
+        (0, 66, DeviceError::WrongLength),
+        (0, 68, DeviceError::WrongLength),
+    ] {
+        let mut data = sign_data.clone();
+        data[2] = mode;
+        data.resize(length, 0);
+        let invalid = Frame::new(CommandCode::SignMlDsa as u8, data).unwrap();
+        assert_eq!(device.execute_inner(admin, &invalid), Frame::error(error));
+    }
     let signature = device.execute_inner(admin, &sign);
     assert_eq!(signature.command, CommandCode::SignMlDsa as u8 | 0x80);
     assert!(signature.data.len() > 3_136);
@@ -153,14 +162,11 @@ fn post_quantum_commands_sign_encapsulate_and_survive_persistence() {
     for id in [1, 2, 3, 4, 7, 8, 9, 10, 11, 12] {
         let hash = software_key_core::post_quantum::MlDsaPrehash::from_id(id).unwrap();
         let digest = vec![0x42; hash.digest_length()];
+        let mu = set
+            .prehash_mu(&public_dsa.data[1..], &digest, context, hash)
+            .unwrap();
         for mode in [0, 1, 2] {
-            let data = [
-                DSA_ID.to_be_bytes().as_slice(),
-                &[mode, id, context.len() as u8],
-                context,
-                &digest,
-            ]
-            .concat();
+            let data = [DSA_ID.to_be_bytes().as_slice(), &[mode], &mu].concat();
             let frame = Frame::new(CommandCode::SignMlDsa as u8, data.clone()).unwrap();
             let response = device.execute_inner(admin, &frame);
             assert_eq!(response.command, CommandCode::SignMlDsa as u8 | 0x80);
@@ -239,6 +245,7 @@ fn post_quantum_commands_sign_encapsulate_and_survive_persistence() {
     let mut restored = Device::from_persistent_state(config, &state).unwrap();
     assert_eq!(restored.execute_inner(admin, &decapsulate).data, shared);
     let restored_signature = restored.execute_inner(admin, &sign);
+    assert_eq!(restored_signature.data, signature.data);
     verify_ml_dsa(
         MlDsaParameterSet::MlDsa87,
         &public_dsa.data[1..],
@@ -342,14 +349,11 @@ fn post_quantum_expanded_and_combined_imports_survive_persistence() {
                     // Standard wrapped-object PKCS #8 preserves seedless keys too.
                     let wrapped = encode_wrapped_object(record).unwrap();
                     assert_eq!(decode_wrapped_object(&wrapped).unwrap(), *record);
+                    let mut state = parameters.message_mu(&public, &[]).unwrap();
+                    state.update(b"expanded import");
                     let sign = Frame::new(
                         CommandCode::SignMlDsa as u8,
-                        [
-                            74_u16.to_be_bytes().as_slice(),
-                            &[0, 0, 0],
-                            b"expanded import",
-                        ]
-                        .concat(),
+                        [74_u16.to_be_bytes().as_slice(), &[0], &state.finalize()].concat(),
                     )
                     .unwrap();
                     let response = device.execute_inner(admin, &sign);
@@ -406,9 +410,13 @@ fn post_quantum_seed_imports_use_existing_asymmetric_object_commands() {
         &Frame::new(CommandCode::GetPublicKey as u8, 72_u16.to_be_bytes()).unwrap(),
     );
     assert_eq!(public.data.len(), 1 + 1_312);
+    let mut state = MlDsaParameterSet::MlDsa44
+        .message_mu(&public.data[1..], &[])
+        .unwrap();
+    state.update(b"seed import");
     let sign = Frame::new(
         CommandCode::SignMlDsa as u8,
-        [72_u16.to_be_bytes().as_slice(), &[0, 0, 0], b"seed import"].concat(),
+        [72_u16.to_be_bytes().as_slice(), &[0], &state.finalize()].concat(),
     )
     .unwrap();
     let signature = device.execute_inner(admin, &sign).data;
