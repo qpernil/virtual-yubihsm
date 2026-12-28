@@ -232,7 +232,7 @@ mod hsmauth {
                 };
                 let transport = Arc::new(PcscTransport {
                     card: Mutex::new(card),
-                    reader: reader.clone(),
+                    reader,
                 });
                 if Client.select(transport.as_ref()).is_err() {
                     continue;

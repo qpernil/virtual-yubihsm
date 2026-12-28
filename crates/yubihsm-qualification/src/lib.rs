@@ -40,7 +40,6 @@ const RESPONSE_BIT: u8 = 0x80;
 const ERROR_COMMAND: u8 = 0x7f;
 const MAC_LENGTH: usize = 8;
 const CHALLENGE_LENGTH: usize = 8;
-const AUTHENTICATION_ALGORITHM_AES128_YUBICO: u8 = Algorithm::Aes128YubicoAuthentication as u8;
 const OPTION_COMMAND_AUDIT: u8 = 0x03;
 const OPTION_FORCE_AUDIT: u8 = 0x01;
 const OPTION_ON: u8 = 1;
@@ -1186,16 +1185,14 @@ fn rsa_wrapping_scenario(
 
     let mut put_wrapped = private_wrap_id.to_be_bytes().to_vec();
     put_wrapped.push(ObjectType::AsymmetricKey as u8);
-    put_wrapped.extend_from_slice(&ec_id.to_be_bytes());
-    put_wrapped.extend_from_slice(b"wrapped ec key");
-    put_wrapped.resize(45, 0);
-    put_wrapped.extend_from_slice(&1_u16.to_be_bytes());
-    put_wrapped.extend_from_slice(&ec_capabilities.to_bytes());
-    put_wrapped.extend_from_slice(&[
-        Algorithm::EcP256 as u8,
-        Algorithm::RsaOaepSha256 as u8,
-        Algorithm::Mgf1Sha384 as u8,
-    ]);
+    put_wrapped.extend(object_header(
+        ec_id,
+        "wrapped ec key",
+        1,
+        ec_capabilities,
+        Algorithm::EcP256,
+    ));
+    put_wrapped.extend_from_slice(&[Algorithm::RsaOaepSha256 as u8, Algorithm::Mgf1Sha384 as u8]);
     put_wrapped.extend_from_slice(&wrapped_key);
     put_wrapped.extend_from_slice(&label_digest);
     let response = session.command(
@@ -1320,10 +1317,10 @@ fn run_extensions(
     unsupported: &mut Vec<&'static str>,
 ) -> Result<(), QualificationError> {
     run_case(passed, "X25519 key agreement", || {
-        x25519_scenario(transport, credentials)
+        montgomery_scenario(transport, credentials, MontgomeryCurve::X25519)
     })?;
     run_case(passed, "X448 key agreement", || {
-        x448_scenario(transport, credentials)
+        montgomery_scenario(transport, credentials, MontgomeryCurve::X448)
     })?;
     run_case(passed, "Ed448 signing", || {
         ed448_scenario(transport, credentials)
@@ -1438,12 +1435,14 @@ fn rsa_pkcs1_wrapping_scenario(
 
     let mut put = private_wrap_id.to_be_bytes().to_vec();
     put.push(ObjectType::SymmetricKey as u8);
-    put.extend_from_slice(&imported_id.to_be_bytes());
-    put.extend_from_slice(b"direct imported");
-    put.resize(45, 0);
-    put.extend_from_slice(&1_u16.to_be_bytes());
-    put.extend_from_slice(&key_capabilities.to_bytes());
-    put.extend_from_slice(&[Algorithm::Aes128 as u8, 0, 0]);
+    put.extend(object_header(
+        imported_id,
+        "direct imported",
+        1,
+        key_capabilities,
+        Algorithm::Aes128,
+    ));
+    put.extend_from_slice(&[0, 0]);
     put.extend_from_slice(&wrapped);
     let response = session.command(
         transport,
@@ -1486,67 +1485,42 @@ fn rsa_pkcs1_wrapping_scenario(
     session.close(transport)
 }
 
-fn x25519_scenario(transport: &mut dyn FrameTransport, credentials: &Credentials) -> CaseResult {
+fn montgomery_scenario(
+    transport: &mut dyn FrameTransport,
+    credentials: &Credentials,
+    curve: MontgomeryCurve,
+) -> CaseResult {
+    let (algorithm, first_id, label, length) = match curve {
+        MontgomeryCurve::X25519 => (Algorithm::X25519, 0x7980, "qualification x25519", 32),
+        MontgomeryCurve::X448 => (Algorithm::X448, 0x7981, "qualification x448", 56),
+    };
     let mut session = SymmetricSession::open(transport, credentials)?;
     let objects = list_objects(transport, &mut session)?;
-    let id = unused_id(&objects, ObjectType::AsymmetricKey, 0x7980)?;
+    let id = unused_id(&objects, ObjectType::AsymmetricKey, first_id)?;
     let response = session.command(
         transport,
         generate_asymmetric_key(
             id,
             CapabilitySet::from_capabilities([Capability::DeriveEcdh]),
-            Algorithm::X25519,
-            "qualification x25519",
+            algorithm,
+            label,
         ),
     )?;
     expect_response(&response, CommandCode::GenerateAsymmetricKey)?;
     let public = get_public_key(transport, &mut session, id, ObjectType::AsymmetricKey)?;
     ensure(
-        public.len() == 33 && public[0] == Algorithm::X25519 as u8,
-        "X25519 returned an invalid public key",
+        public.len() == length + 1 && public[0] == algorithm as u8,
+        format!("{curve:?} returned an invalid public key"),
     )?;
-    let peer = SoftwareMontgomeryKey::from_serialized(MontgomeryCurve::X25519, &[0x33; 32])
-        .map_err(|error| format!("invalid X25519 qualification peer: {error:?}"))?;
+    let peer = SoftwareMontgomeryKey::from_serialized(curve, &[0x33; 56][..length])
+        .map_err(|error| format!("invalid {curve:?} qualification peer: {error:?}"))?;
     let device_secret = derive_montgomery(transport, &mut session, id, &peer.public_key())?;
     let peer_secret = peer
         .derive(&public[1..])
-        .map_err(|error| format!("independent X25519 derivation failed: {error:?}"))?;
+        .map_err(|error| format!("independent {curve:?} derivation failed: {error:?}"))?;
     ensure(
-        device_secret == *peer_secret && device_secret.len() == 32,
-        "X25519 device and independent peer derived different secrets",
-    )?;
-    delete_object(transport, &mut session, id, ObjectType::AsymmetricKey)?;
-    session.close(transport)
-}
-
-fn x448_scenario(transport: &mut dyn FrameTransport, credentials: &Credentials) -> CaseResult {
-    let mut session = SymmetricSession::open(transport, credentials)?;
-    let objects = list_objects(transport, &mut session)?;
-    let id = unused_id(&objects, ObjectType::AsymmetricKey, 0x7981)?;
-    let response = session.command(
-        transport,
-        generate_asymmetric_key(
-            id,
-            CapabilitySet::from_capabilities([Capability::DeriveEcdh]),
-            Algorithm::X448,
-            "qualification x448",
-        ),
-    )?;
-    expect_response(&response, CommandCode::GenerateAsymmetricKey)?;
-    let public = get_public_key(transport, &mut session, id, ObjectType::AsymmetricKey)?;
-    ensure(
-        public.len() == 57 && public[0] == Algorithm::X448 as u8,
-        "X448 returned an invalid public key",
-    )?;
-    let peer = SoftwareMontgomeryKey::from_serialized(MontgomeryCurve::X448, &[0x33; 56])
-        .map_err(|error| format!("invalid X448 qualification peer: {error:?}"))?;
-    let device_secret = derive_montgomery(transport, &mut session, id, &peer.public_key())?;
-    let peer_secret = peer
-        .derive(&public[1..])
-        .map_err(|error| format!("independent X448 derivation failed: {error:?}"))?;
-    ensure(
-        device_secret == *peer_secret && device_secret.len() == 56,
-        "X448 device and independent peer derived different secrets",
+        device_secret == *peer_secret && device_secret.len() == length,
+        format!("{curve:?} device and independent peer derived different secrets"),
     )?;
     delete_object(transport, &mut session, id, ObjectType::AsymmetricKey)?;
     session.close(transport)
@@ -2704,6 +2678,22 @@ fn unused_id(
         .ok_or_else(|| format!("no unused {object_type:?} object ID remains"))
 }
 
+fn object_header(
+    id: u16,
+    label: &str,
+    domains: u16,
+    capabilities: CapabilitySet,
+    algorithm: Algorithm,
+) -> Vec<u8> {
+    let mut data = id.to_be_bytes().to_vec();
+    data.extend_from_slice(label.as_bytes());
+    data.resize(42, 0);
+    data.extend_from_slice(&domains.to_be_bytes());
+    data.extend_from_slice(&capabilities.to_bytes());
+    data.push(algorithm as u8);
+    data
+}
+
 fn put_opaque(
     id: u16,
     domains: u16,
@@ -2711,12 +2701,7 @@ fn put_opaque(
     label: &str,
     payload: &[u8],
 ) -> Frame {
-    let mut data = id.to_be_bytes().to_vec();
-    data.extend_from_slice(label.as_bytes());
-    data.resize(42, 0);
-    data.extend_from_slice(&domains.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(Algorithm::OpaqueData as u8);
+    let mut data = object_header(id, label, domains, capabilities, Algorithm::OpaqueData);
     data.extend_from_slice(payload);
     Frame::new(CommandCode::PutOpaque as u8, data).unwrap()
 }
@@ -2733,12 +2718,7 @@ fn put_secret_key(
         command,
         CommandCode::PutHmacKey | CommandCode::PutSymmetricKey
     ));
-    let mut data = id.to_be_bytes().to_vec();
-    data.extend_from_slice(label.as_bytes());
-    data.resize(42, 0);
-    data.extend_from_slice(&1_u16.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(algorithm as u8);
+    let mut data = object_header(id, label, 1, capabilities, algorithm);
     data.extend_from_slice(key);
     Frame::new(command as u8, data).unwrap()
 }
@@ -2749,12 +2729,7 @@ fn generate_asymmetric_key(
     algorithm: Algorithm,
     label: &str,
 ) -> Frame {
-    let mut data = id.to_be_bytes().to_vec();
-    data.extend_from_slice(label.as_bytes());
-    data.resize(42, 0);
-    data.extend_from_slice(&1_u16.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(algorithm as u8);
+    let data = object_header(id, label, 1, capabilities, algorithm);
     Frame::new(CommandCode::GenerateAsymmetricKey as u8, data).unwrap()
 }
 
@@ -2813,12 +2788,7 @@ fn put_wrap_key(
     delegated_capabilities: CapabilitySet,
     key: &[u8],
 ) -> Frame {
-    let mut data = id.to_be_bytes().to_vec();
-    data.extend_from_slice(b"qualification wrap");
-    data.resize(42, 0);
-    data.extend_from_slice(&1_u16.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(algorithm as u8);
+    let mut data = object_header(id, "qualification wrap", 1, capabilities, algorithm);
     data.extend_from_slice(&delegated_capabilities.to_bytes());
     data.extend_from_slice(key);
     Frame::new(CommandCode::PutWrapKey as u8, data).unwrap()
@@ -2831,12 +2801,7 @@ fn generate_wrap_key(
     delegated_capabilities: CapabilitySet,
     label: &str,
 ) -> Frame {
-    let mut data = id.to_be_bytes().to_vec();
-    data.extend_from_slice(label.as_bytes());
-    data.resize(42, 0);
-    data.extend_from_slice(&1_u16.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(algorithm as u8);
+    let mut data = object_header(id, label, 1, capabilities, algorithm);
     data.extend_from_slice(&delegated_capabilities.to_bytes());
     Frame::new(CommandCode::GenerateWrapKey as u8, data).unwrap()
 }
@@ -2848,24 +2813,20 @@ fn put_public_wrap_key(
     delegated_capabilities: CapabilitySet,
     modulus: &[u8],
 ) -> Frame {
-    let mut data = id.to_be_bytes().to_vec();
-    data.extend_from_slice(b"qualification public wrap");
-    data.resize(42, 0);
-    data.extend_from_slice(&1_u16.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(algorithm as u8);
+    let mut data = object_header(id, "qualification public wrap", 1, capabilities, algorithm);
     data.extend_from_slice(&delegated_capabilities.to_bytes());
     data.extend_from_slice(modulus);
     Frame::new(CommandCode::PutPublicWrapKey as u8, data).unwrap()
 }
 
 fn put_otp_aead_key(id: u16, capabilities: CapabilitySet, nonce_id: u32, key: &[u8]) -> Frame {
-    let mut data = id.to_be_bytes().to_vec();
-    data.extend_from_slice(b"qualification otp");
-    data.resize(42, 0);
-    data.extend_from_slice(&1_u16.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(Algorithm::Aes128YubicoOtp as u8);
+    let mut data = object_header(
+        id,
+        "qualification otp",
+        1,
+        capabilities,
+        Algorithm::Aes128YubicoOtp,
+    );
     data.extend_from_slice(&nonce_id.to_le_bytes());
     data.extend_from_slice(key);
     Frame::new(CommandCode::PutOtpAeadKey as u8, data).unwrap()
@@ -2896,12 +2857,13 @@ fn put_named_authentication_key(
     delegated_capabilities: CapabilitySet,
     static_keys: &[u8; 32],
 ) -> Frame {
-    let mut data = id.to_be_bytes().to_vec();
-    data.extend_from_slice(label.as_bytes());
-    data.resize(42, 0);
-    data.extend_from_slice(&domains.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(AUTHENTICATION_ALGORITHM_AES128_YUBICO);
+    let mut data = object_header(
+        id,
+        label,
+        domains,
+        capabilities,
+        Algorithm::Aes128YubicoAuthentication,
+    );
     data.extend_from_slice(&delegated_capabilities.to_bytes());
     data.extend_from_slice(static_keys);
     Frame::new(CommandCode::PutAuthenticationKey as u8, data).unwrap()
@@ -2914,12 +2876,13 @@ fn put_asymmetric_authentication_key(
     delegated_capabilities: CapabilitySet,
     public_key: &[u8],
 ) -> Frame {
-    let mut data = id.to_be_bytes().to_vec();
-    data.extend_from_slice(b"qualification asymmetric auth");
-    data.resize(42, 0);
-    data.extend_from_slice(&domains.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(Algorithm::EcP256YubicoAuthentication as u8);
+    let mut data = object_header(
+        id,
+        "qualification asymmetric auth",
+        domains,
+        capabilities,
+        Algorithm::EcP256YubicoAuthentication,
+    );
     data.extend_from_slice(&delegated_capabilities.to_bytes());
     data.extend_from_slice(public_key);
     Frame::new(CommandCode::PutAuthenticationKey as u8, data).unwrap()
