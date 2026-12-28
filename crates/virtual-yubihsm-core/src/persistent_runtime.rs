@@ -219,6 +219,35 @@ mod tests {
     }
 
     #[test]
+    fn failed_writer_rejects_read_only_commands() {
+        let directory = temporary_directory();
+        let runtime = PersistentDevice::open(
+            DeviceConfig::default(),
+            &directory,
+            PersistenceMode::Immediate,
+            || {},
+        )
+        .unwrap();
+        let handle = runtime.handle();
+        fs::rename(runtime.state_path(), directory.join("saved")).unwrap();
+        fs::create_dir(runtime.state_path()).unwrap();
+        assert!(
+            handle
+                .persistence
+                .record_mutation()
+                .unwrap()
+                .wait()
+                .is_err()
+        );
+        let info = Frame::new(CommandCode::GetDeviceInfo as u8, Vec::new())
+            .unwrap()
+            .encode();
+        assert!(handle.execute(&info).is_err());
+        assert!(runtime.shutdown().is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn corrupt_state_fails_closed_without_replacement() {
         let directory = temporary_directory();
         let config = DeviceConfig::default();

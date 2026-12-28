@@ -289,6 +289,11 @@ through its final persistence flush. The sidecar remains present when unlocked;
 the kernel lock, rather than file existence, records ownership. A concurrent
 owner is a startup error.
 
+The persistent runtime checks writer health before command processing and
+checks the mutation receipt or writer health before replying. Read-only
+commands also fail after a write failure. USB quiescence flushes pending
+changes before the worker acknowledges the supervisor.
+
 The CBOR image is deliberately not encrypted. It contains private key material
 and Authentication Keys, so `STATE_DIRECTORY` is part of the trusted boundary
 and must only be accessible to the worker identity and the administrator.
@@ -357,14 +362,15 @@ sessions on bind, unbind and disable events, stalls unsupported control
 requests, and participates in the supervisor's quiesce handshake. The
 supervisor turns the worker's Microsoft OS declaration into the special string
 descriptor and compatible-ID vendor response that make Windows bind WinUSB
-without a separate INF. The display
-power state follows the published USB personality rather than any particular
-button. KEY3 uses the same detach/reinsert lifecycle as `virtual-yubikey`, so
-ejecting is one way to publish no personality and reinsertion restores it.
-KEY3 is tracked as a current logical level rather than a queue of edges: the
-worker samples its initial active-low GPIO value, coalesces notifications, and
-always converges USB presence to the latest physical state. A dropped wake can
-therefore never strand the worker in the ejected state.
+without a separate INF. The display follows the published USB personality.
+
+The `usb_gadget_worker::runtime` control loop handles endpoint validation,
+configuration and quiescence for both virtual devices. It polls KEY3 with the
+supervisor channel and samples the current button level after draining edges.
+Holding KEY3 keeps USB absent. A release during endpoint teardown is observed
+before waiting for another edge. SIGINT and SIGTERM remain effective while
+ejected. The USB workers share display, serial and persistence option parsing
+through `usb_gadget_worker_io`. The HSM requires a nonzero serial.
 
 Bulk command reception starts only after the supervisor reports `Enable`.
 If FunctionFS cancels OUT I/O on disable or unbind, reception parks until a newer

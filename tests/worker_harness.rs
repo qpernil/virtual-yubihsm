@@ -143,6 +143,17 @@ fn real_reconnect_input_quiesces_and_reinserts_then_restarts_from_state() {
 }
 
 #[test]
+fn ejected_worker_honors_sigterm() {
+    let directory = TestDirectory::new().unwrap();
+    let mut worker = ready(&directory);
+    worker.set_input("reconnect-button", true).unwrap();
+    let absent = worker.receive().unwrap();
+    assert_eq!(absent.kind, Kind::Configure);
+    worker.quiesce(absent.request_id).unwrap();
+    assert!(worker.terminate().unwrap().success());
+}
+
+#[test]
 fn configuration_rejection_and_stale_generation_fail_closed() {
     let directory = TestDirectory::new().unwrap();
     let mut worker = launch(&directory);

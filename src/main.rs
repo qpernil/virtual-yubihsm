@@ -5,42 +5,20 @@
 #[cfg(all(unix, feature = "worker-harness"))]
 use usb_gadget_harness as _;
 
-#[cfg(unix)]
-mod buttons;
 #[cfg(any(unix, test))]
 mod display;
 #[cfg(unix)]
 mod functionfs;
 #[cfg(any(unix, test))]
 mod usb_identity;
-#[cfg(any(unix, test))]
-mod worker_protocol;
 
-use std::{env, io, time::Duration};
+#[cfg(test)]
+use std::time::Duration;
+use std::{env, io};
 #[cfg(unix)]
-use usb_gadget_worker::unix::{STOP_REQUESTED, install_worker_signal_handlers};
+use usb_gadget_worker::unix::install_worker_signal_handlers;
+use usb_gadget_worker_io::options::{DisplayKind, WorkerOptions};
 use virtual_yubihsm_core::PersistenceMode;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DisplayKind {
-    St7789Spi,
-    Sh1106Spi,
-    Sh1106I2c,
-}
-
-impl DisplayKind {
-    fn parse(value: &str) -> io::Result<Self> {
-        match value {
-            "st7789-spi" => Ok(Self::St7789Spi),
-            "sh1106-spi" => Ok(Self::Sh1106Spi),
-            "sh1106-i2c" => Ok(Self::Sh1106I2c),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid display {value:?}; use st7789-spi, sh1106-spi, or sh1106-i2c"),
-            )),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Options {
@@ -70,7 +48,6 @@ fn run() -> io::Result<()> {
             options.display,
             options.persistence,
             options.unlimited_storage,
-            &STOP_REQUESTED,
         )
     }
 
@@ -85,9 +62,7 @@ fn run() -> io::Result<()> {
 }
 
 fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> io::Result<Option<Options>> {
-    let mut serial = 12_345_678;
-    let mut display = DisplayKind::St7789Spi;
-    let mut persistence = PersistenceMode::Batched(Duration::from_millis(500));
+    let mut common = WorkerOptions::default();
     let mut unlimited_storage = false;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -104,63 +79,25 @@ fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> io::Result<Op
                 );
                 return Ok(None);
             }
-            "--serial" => {
-                let value = arguments.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--serial needs a value")
-                })?;
-                serial = value.parse().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "invalid decimal serial number")
-                })?;
-                if serial == 0 {
+            _ => {
+                common.parse_option(&argument, &mut arguments)?;
+                if common.serial == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "serial number must be nonzero",
                     ));
                 }
             }
-            "--display" => {
-                let value = arguments.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--display needs a value")
-                })?;
-                display = DisplayKind::parse(&value)?;
-            }
-            value if value.starts_with("--display=") => {
-                display = DisplayKind::parse(&value["--display=".len()..])?;
-            }
-            "--persistence" => {
-                let value = arguments.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--persistence needs a value")
-                })?;
-                persistence = parse_persistence(&value)?;
-            }
-            value if value.starts_with("--persistence=") => {
-                persistence = parse_persistence(&value["--persistence=".len()..])?;
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("unknown argument {argument}"),
-                ));
-            }
         }
     }
     Ok(Some(Options {
         unlimited_storage,
-        serial,
-        display,
-        persistence,
+        serial: common.serial,
+        display: common.display,
+        persistence: common
+            .batch_interval
+            .map_or(PersistenceMode::Immediate, PersistenceMode::Batched),
     }))
-}
-
-fn parse_persistence(value: &str) -> io::Result<PersistenceMode> {
-    match value {
-        "batched" => Ok(PersistenceMode::Batched(Duration::from_millis(500))),
-        "immediate" => Ok(PersistenceMode::Immediate),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid persistence mode {value:?}; use batched or immediate"),
-        )),
-    }
 }
 
 #[cfg(test)]

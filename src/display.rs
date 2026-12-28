@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use usb_gadget_worker_io::File;
 #[cfg(unix)]
-use usb_gadget_worker_io::display::{Backend, Display};
+use usb_gadget_worker_io::display::Display;
 
 #[cfg(unix)]
 const BUSY_CADENCE: Cadence = Cadence::new(Duration::from_millis(67), Duration::from_millis(33));
@@ -316,13 +316,8 @@ impl Hardware {
 
     fn render(&mut self, led_on: bool) {
         if self.display.is_none() {
-            let backend = match self.kind {
-                crate::DisplayKind::St7789Spi => Backend::St7789Spi,
-                crate::DisplayKind::Sh1106Spi => Backend::Sh1106Spi,
-                crate::DisplayKind::Sh1106I2c => Backend::Sh1106I2c,
-            };
             match Display::from_raw_fds(
-                backend,
+                self.kind.backend(),
                 self.bus.as_raw_fd(),
                 Some(self.control.as_raw_fd()),
             ) {

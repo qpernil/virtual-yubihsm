@@ -1411,7 +1411,6 @@ name = "virtual-yubihsm"
 version = "0.1.0"
 dependencies = [
  "display-backends",
- "libc",
  "usb-gadget-harness",
  "usb-gadget-worker",
  "usb-gadget-worker-io",
