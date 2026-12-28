@@ -38,9 +38,7 @@ use software_key_core::{
     rsa_signing::RsaHashAlgorithm,
     secure_channel::yubico_password_kdf,
     software_key_agreement::{MontgomeryCurve, SoftwareMontgomeryKey, derive_with_signing_key},
-    software_signing::{
-        EcCurve, EdwardsCurve, KeyKind, SignatureScheme, SoftwarePublicKey, SoftwareSigningKey,
-    },
+    software_signing::{EcCurve, KeyKind, SoftwarePublicKey, SoftwareSigningKey},
     software_symmetric::{
         AES_BLOCK_SIZE, AES_CCM_NONCE_SIZE, AES_CCM_TAG_SIZE, aes_cmac, decrypt_aes_cbc,
         decrypt_aes_ccm, decrypt_aes_ecb, decrypt_yubico_otp_aead, encrypt_aes_cbc,
@@ -240,26 +238,8 @@ impl Default for DeviceConfig {
             version: [2, 5, 0],
             serial: 12_345_678,
             log_capacity: 62,
-            algorithms: Algorithm::OFFICIAL
-                .into_iter()
-                .chain([
-                    Algorithm::X25519,
-                    Algorithm::X448,
-                    Algorithm::Ed448,
-                    Algorithm::MlDsa44,
-                    Algorithm::MlDsa65,
-                    Algorithm::MlDsa87,
-                    Algorithm::MlKem512,
-                    Algorithm::MlKem768,
-                    Algorithm::MlKem1024,
-                    Algorithm::HybridMlKem768P256,
-                    Algorithm::HybridMlKem768X25519,
-                    Algorithm::HybridMlKem1024P384,
-                    Algorithm::CompositeMlDsa44P256,
-                    Algorithm::CompositeMlDsa65P384,
-                    Algorithm::CompositeMlDsa87P384,
-                    Algorithm::CompositeMlDsa44Ed25519,
-                ])
+            algorithms: (1..=u8::MAX)
+                .filter_map(Algorithm::from_byte)
                 .filter(|algorithm| algorithm.supported_by_firmware())
                 .map(|algorithm| algorithm as u8)
                 .collect(),
@@ -333,11 +313,7 @@ impl Device {
 
     /// Process one complete YubiHSM connector message.
     pub fn handle_encoded(&mut self, encoded: &[u8]) -> Vec<u8> {
-        let response = match Frame::parse(encoded) {
-            Ok(request) => self.handle_frame(request),
-            Err(error) => Frame::error(error),
-        };
-        response.encode()
+        self.handle_encoded_with(encoded, |_, _| None)
     }
 
     /// Process a message while allowing a transport or compatibility fixture
@@ -351,11 +327,7 @@ impl Device {
     where
         F: FnMut(SessionAuthorization, &Frame) -> Option<Frame>,
     {
-        let response = match Frame::parse(encoded) {
-            Ok(request) => self.handle_frame_with(request, &mut handler),
-            Err(error) => Frame::error(error),
-        };
-        response.encode()
+        self.handle_encoded_with_hooks(encoded, &mut handler, &mut |_, _, _| {})
     }
 
     /// Process a message with the built-in implementation and observe the
@@ -367,28 +339,34 @@ impl Device {
     where
         O: FnMut(SessionAuthorization, &Frame, &Frame),
     {
-        let response = match Frame::parse(encoded) {
-            Ok(request) => self.handle_frame_with_hooks(request, &mut |_, _| None, &mut observer),
+        self.handle_encoded_with_hooks(encoded, &mut |_, _| None, &mut observer)
+    }
+
+    fn handle_encoded_with_hooks<F, O>(
+        &mut self,
+        encoded: &[u8],
+        handler: &mut F,
+        observer: &mut O,
+    ) -> Vec<u8>
+    where
+        F: FnMut(SessionAuthorization, &Frame) -> Option<Frame>,
+        O: FnMut(SessionAuthorization, &Frame, &Frame),
+    {
+        match Frame::parse(encoded) {
+            Ok(request) => self.handle_frame_with_hooks(&request, handler, observer),
             Err(error) => Frame::error(error),
-        };
-        response.encode()
+        }
+        .encode()
     }
 
     /// Process one complete outer protocol frame.
     pub fn handle_frame(&mut self, request: Frame) -> Frame {
-        self.handle_frame_with(request, &mut |_, _| None)
-    }
-
-    fn handle_frame_with<F>(&mut self, request: Frame, handler: &mut F) -> Frame
-    where
-        F: FnMut(SessionAuthorization, &Frame) -> Option<Frame>,
-    {
-        self.handle_frame_with_hooks(request, handler, &mut |_, _, _| {})
+        self.handle_frame_with_hooks(&request, &mut |_, _| None, &mut |_, _, _| {})
     }
 
     fn handle_frame_with_hooks<F, O>(
         &mut self,
-        request: Frame,
+        request: &Frame,
         handler: &mut F,
         observer: &mut O,
     ) -> Frame
@@ -401,15 +379,14 @@ impl Device {
             Some(
                 CommandCode::Echo | CommandCode::GetDeviceInfo | CommandCode::GetDevicePublicKey,
             ) => {
-                return self.execute_plain(&request);
+                return self.execute_plain(request);
             }
-            Some(CommandCode::CreateSession) => self.create_session(&request),
-            Some(CommandCode::AuthenticateSession) => self.authenticate_session(&request),
+            Some(CommandCode::CreateSession) => self.create_session(request),
+            Some(CommandCode::AuthenticateSession) => self.authenticate_session(request),
             Some(CommandCode::SessionMessage) => {
-                self.session_message_with(&request, handler, observer)
+                self.session_message_with(request, handler, observer)
             }
-            Some(_) => Err(DeviceError::InvalidCommand),
-            None => Err(DeviceError::InvalidCommand),
+            _ => Err(DeviceError::InvalidCommand),
         };
         result.unwrap_or_else(Frame::error)
     }
@@ -568,9 +545,7 @@ impl Device {
     }
 
     fn authenticate_session(&mut self, request: &Frame) -> Result<Frame> {
-        let sid = decode_request::<AuthenticateSessionRequest>(&request.data)?
-            .0
-            .session_id;
+        let sid = decode_request::<SessionEnvelopeRequest>(&request.data)?.session_id;
         let mut entry = self
             .sessions
             .remove(&sid)
@@ -620,9 +595,7 @@ impl Device {
         F: FnMut(SessionAuthorization, &Frame) -> Option<Frame>,
         O: FnMut(SessionAuthorization, &Frame, &Frame),
     {
-        let sid = decode_request::<SessionMessageRequest>(&request.data)?
-            .0
-            .session_id;
+        let sid = decode_request::<SessionEnvelopeRequest>(&request.data)?.session_id;
         let mut entry = self
             .sessions
             .remove(&sid)
@@ -947,7 +920,7 @@ impl Device {
             }
             CommandCode::ListObjects => self.list_objects(authorization, &request.data),
             CommandCode::GetObjectInfo => {
-                let key = decode_request::<GetObjectInfoRequest>(&request.data)?.0.key;
+                let key = decode_request::<ObjectKeyRequest>(&request.data)?.key;
                 let object = self.objects.get(&key).ok_or(DeviceError::ObjectNotFound)?;
                 authorization.require_visible(&object.info)?;
                 let mut info = object.info.clone();
@@ -1055,7 +1028,7 @@ impl Device {
                 }
             }
             CommandCode::DeleteObject => {
-                let key = decode_request::<DeleteObjectRequest>(&request.data)?.0.key;
+                let key = decode_request::<ObjectKeyRequest>(&request.data)?.key;
                 if key.object_type == ObjectType::AuthenticationKey
                     && key.id == authorization.authentication_key_id
                 {
@@ -1126,21 +1099,27 @@ impl Device {
             .map_err(|_| DeviceError::InvalidData)
     }
 
+    fn enabled_key(
+        &self,
+        authorization: SessionAuthorization,
+        object_type: ObjectType,
+        id: u16,
+    ) -> Result<&ObjectRecord> {
+        let object = self
+            .objects
+            .get(&ObjectKey { object_type, id })
+            .ok_or(DeviceError::ObjectNotFound)?;
+        authorization.require_visible(&object.info)?;
+        self.require_algorithm_enabled(object.info.algorithm)?;
+        Ok(object)
+    }
+
     fn asymmetric_object(
         &self,
         authorization: SessionAuthorization,
         id: u16,
     ) -> Result<&ObjectRecord> {
-        let object = self
-            .objects
-            .get(&ObjectKey {
-                object_type: ObjectType::AsymmetricKey,
-                id,
-            })
-            .ok_or(DeviceError::ObjectNotFound)?;
-        authorization.require_visible(&object.info)?;
-        self.require_algorithm_enabled(object.info.algorithm)?;
-        Ok(object)
+        self.enabled_key(authorization, ObjectType::AsymmetricKey, id)
     }
 
     fn change_authentication_key(&mut self, data: &[u8]) -> Result<Vec<u8>> {
@@ -1167,6 +1146,31 @@ impl Device {
         updated.material = ObjectMaterial::Authentication(material);
         self.write_object(updated)?;
         Ok(id.to_be_bytes().to_vec())
+    }
+
+    fn new_object_info(
+        &self,
+        header: ObjectHeader<'_>,
+        object_type: ObjectType,
+        material_len: usize,
+        generate: bool,
+        delegated_capabilities: CapabilitySet,
+    ) -> Result<ObjectInfo> {
+        Ok(ObjectInfo {
+            capabilities: header.capabilities,
+            id: self.resolve_id(object_type, header.requested_id)?,
+            length: object_type
+                .info_length(header.algorithm, material_len)?
+                .try_into()
+                .map_err(|_| DeviceError::WrongLength)?,
+            domains: header.domains,
+            object_type,
+            algorithm: header.algorithm,
+            sequence: 0,
+            origin: if generate { 1 } else { 2 },
+            label: trim_label(header.label),
+            delegated_capabilities,
+        })
     }
 
     fn resolve_id(&self, object_type: ObjectType, requested: u16) -> Result<u16> {
@@ -1229,7 +1233,7 @@ impl Device {
             })?;
             record.material = ObjectMaterial::SigningKey(SoftwareSigningKey::Rsa(validated));
         }
-        self.write_object(record)
+        self.store_validated_object(record)
     }
 
     // Charge the device-reported logical length in whole pages. This matches
@@ -1263,6 +1267,10 @@ impl Device {
     fn write_object(&mut self, mut record: ObjectRecord) -> Result<()> {
         record.promote_private_material()?;
         record.validate()?;
+        self.store_validated_object(record)
+    }
+
+    fn store_validated_object(&mut self, mut record: ObjectRecord) -> Result<()> {
         self.check_storage_capacity(&record)?;
         // Every protocol import path reaches this point after authorization,
         // including wrapped-object imports. Validate before consuming an object
@@ -1384,19 +1392,15 @@ fn parse_authentication_key_material(
     }
 }
 
-fn asymmetric_key_algorithm(algorithm: u8) -> Result<(SignatureScheme, usize)> {
-    match algorithm {
-        47 => Ok((SignatureScheme::EcdsaP224Sha224, 28)),
-        12 => Ok((SignatureScheme::EcdsaP256Sha256, 32)),
-        13 => Ok((SignatureScheme::EcdsaP384Sha384, 48)),
-        14 => Ok((SignatureScheme::EcdsaP521Sha512, 66)),
-        15 => Ok((SignatureScheme::EcdsaSecp256k1Sha256, 32)),
-        16 => Ok((SignatureScheme::EcdsaBrainpoolP256Sha256, 32)),
-        17 => Ok((SignatureScheme::EcdsaBrainpoolP384Sha384, 48)),
-        18 => Ok((SignatureScheme::EcdsaBrainpoolP512Sha512, 64)),
-        46 => Ok((SignatureScheme::Ed25519, 32)),
-        60 => Ok((SignatureScheme::Ed448, 57)),
-        _ => Err(DeviceError::InvalidData),
+fn secret_key_material(generate: bool, supplied: &[u8], length: usize) -> Result<Vec<u8>> {
+    if generate {
+        let mut key = vec![0; length];
+        getrandom::fill(&mut key).map_err(|_| DeviceError::StorageFailed)?;
+        Ok(key)
+    } else if supplied.len() == length {
+        Ok(supplied.to_vec())
+    } else {
+        Err(DeviceError::WrongLength)
     }
 }
 
@@ -1405,160 +1409,68 @@ fn asymmetric_key_material(
     generate: bool,
     supplied: &[u8],
 ) -> Result<ObjectMaterial> {
-    let expected_length = algorithm
+    if generate {
+        if !supplied.is_empty() {
+            return Err(DeviceError::WrongLength);
+        }
+        return generate_asymmetric_material(algorithm);
+    }
+    let expected = algorithm
         .asymmetric_key_length()
         .ok_or(DeviceError::InvalidData)?;
-    if let Some(parameters) = algorithm.ml_kem() {
-        if generate && !supplied.is_empty()
-            || !generate
-                && ![
-                    64,
-                    parameters.expanded_private_key_length(),
-                    64 + parameters.expanded_private_key_length(),
-                ]
-                .contains(&supplied.len())
-        {
+    // Standalone ML keys also accept expanded keys and seed-plus-expanded
+    // encodings. Composite encodings are checked by the suite decoder.
+    if supplied.len() != expected && algorithm.composite_ml_dsa().is_none() {
+        let expanded = algorithm
+            .ml_dsa()
+            .map(|p| p.expanded_private_key_length())
+            .or_else(|| algorithm.ml_kem().map(|p| p.expanded_private_key_length()));
+        if !expanded.is_some_and(|n| supplied.len() == n || supplied.len() == expected + n) {
             return Err(DeviceError::WrongLength);
         }
-        let key = if generate {
-            software_key_core::post_quantum::MlKemPrivateKey::generate(parameters)
-        } else {
-            software_key_core::post_quantum::MlKemPrivateKey::from_serialized(parameters, supplied)
-        }
-        .map_err(|_| DeviceError::InvalidData)?;
-        return Ok(ObjectMaterial::MlKemKey(key));
-    }
-    if let Some(construction) = algorithm.composite_ml_dsa() {
-        if generate && !supplied.is_empty() {
-            return Err(DeviceError::WrongLength);
-        }
-        let key = if generate {
-            software_key_core::composite_ml_dsa::CompositeMlDsaPrivateKey::generate(construction)
-        } else {
-            software_key_core::composite_ml_dsa::CompositeMlDsaPrivateKey::from_serialized(
-                construction,
-                supplied,
-            )
-        }
-        .map_err(|_| DeviceError::InvalidData)?;
-        return Ok(ObjectMaterial::CompositeMlDsaKey(key));
-    }
-    if let Some(construction) = algorithm.hybrid_kem() {
-        if generate && !supplied.is_empty() || !generate && supplied.len() != 32 {
-            return Err(DeviceError::WrongLength);
-        }
-        let key = if generate {
-            HybridKemPrivateKey::generate(construction)
-        } else {
-            HybridKemPrivateKey::from_seed_slice(construction, supplied)
-        }
-        .map_err(|_| DeviceError::InvalidData)?;
-        return Ok(ObjectMaterial::HybridKemKey(key));
-    }
-    if generate && !supplied.is_empty() {
-        return Err(DeviceError::WrongLength);
-    }
-    if matches!(algorithm, Algorithm::X25519 | Algorithm::X448) {
-        let curve = if algorithm == Algorithm::X25519 {
-            MontgomeryCurve::X25519
-        } else {
-            MontgomeryCurve::X448
-        };
-        let key = if generate {
-            SoftwareMontgomeryKey::generate(curve).map_err(|_| DeviceError::StorageFailed)?
-        } else {
-            if supplied.len() != expected_length {
-                return Err(DeviceError::WrongLength);
-            }
-            SoftwareMontgomeryKey::from_serialized(curve, supplied)
-                .map_err(|_| DeviceError::InvalidData)?
-        };
-        return Ok(ObjectMaterial::MontgomeryKey(key));
     }
     if algorithm.is_rsa_key() {
-        let key = if generate {
-            SoftwareSigningKey::generate_for_kind(KeyKind::Rsa {
-                modulus_bits: expected_length * 8,
-            })
-            .map_err(|_| DeviceError::StorageFailed)?
-        } else {
-            if supplied.len() != expected_length {
-                return Err(DeviceError::WrongLength);
-            }
-            let (p, q) = supplied.split_at(expected_length / 2);
-            SoftwareSigningKey::from_rsa_primes(p, q, &[1, 0, 1])
-                .map_err(|_| DeviceError::InvalidData)?
-        };
-        return Ok(ObjectMaterial::SigningKey(key));
+        let (p, q) = supplied.split_at(expected / 2);
+        return SoftwareSigningKey::from_rsa_primes(p, q, &[1, 0, 1])
+            .map(ObjectMaterial::SigningKey)
+            .map_err(|_| DeviceError::InvalidData);
     }
-    let key_kind = asymmetric_key_kind(algorithm)?;
-    if let Some(parameters) = algorithm.ml_dsa() {
-        if !generate
-            && ![
-                32,
-                parameters.expanded_private_key_length(),
-                32 + parameters.expanded_private_key_length(),
-            ]
-            .contains(&supplied.len())
-        {
-            return Err(DeviceError::WrongLength);
-        }
-        let key = if generate {
-            software_key_core::post_quantum::MlDsaPrivateKey::generate(parameters)
-        } else {
-            software_key_core::post_quantum::MlDsaPrivateKey::from_serialized(parameters, supplied)
-        }
-        .map_err(|_| {
-            if generate {
-                DeviceError::StorageFailed
-            } else {
-                DeviceError::InvalidData
-            }
-        })?;
-        return Ok(ObjectMaterial::SigningKey(SoftwareSigningKey::MlDsa(key)));
-    }
-    let key = if generate {
-        SoftwareSigningKey::generate_for_kind(key_kind).map_err(|_| DeviceError::StorageFailed)?
-    } else {
-        if supplied.len() != expected_length {
-            return Err(DeviceError::WrongLength);
-        }
-        SoftwareSigningKey::from_serialized_for_kind(key_kind, supplied)
-            .map_err(|_| DeviceError::InvalidData)?
-    };
-    if key.serialized().map_or(0, |secret| secret.len()) != expected_length {
-        return Err(DeviceError::InvalidData);
-    }
-    Ok(ObjectMaterial::SigningKey(key))
+    crate::object::decode_non_rsa_private_key(algorithm, supplied)
 }
 
-fn asymmetric_key_kind(algorithm: Algorithm) -> Result<KeyKind> {
-    if let Some(parameters) = algorithm.ml_dsa() {
-        return Ok(KeyKind::MlDsa(parameters));
+fn generate_asymmetric_material(algorithm: Algorithm) -> Result<ObjectMaterial> {
+    if let Some(parameters) = algorithm.ml_kem() {
+        return software_key_core::post_quantum::MlKemPrivateKey::generate(parameters)
+            .map(ObjectMaterial::MlKemKey)
+            .map_err(|_| DeviceError::InvalidData);
     }
-    Ok(match algorithm {
-        Algorithm::EcP224 => KeyKind::Ec(EcCurve::P224),
-        Algorithm::EcP256 => KeyKind::Ec(EcCurve::P256),
-        Algorithm::EcP384 => KeyKind::Ec(EcCurve::P384),
-        Algorithm::EcP521 => KeyKind::Ec(EcCurve::P521),
-        Algorithm::EcK256 => KeyKind::Ec(EcCurve::Secp256k1),
-        Algorithm::EcBrainpoolP256 => KeyKind::Ec(EcCurve::BrainpoolP256),
-        Algorithm::EcBrainpoolP384 => KeyKind::Ec(EcCurve::BrainpoolP384),
-        Algorithm::EcBrainpoolP512 => KeyKind::Ec(EcCurve::BrainpoolP512),
-        Algorithm::Ed25519 => KeyKind::Edwards(EdwardsCurve::Ed25519),
-        Algorithm::Ed448 => KeyKind::Edwards(EdwardsCurve::Ed448),
-        Algorithm::Rsa2048 => KeyKind::Rsa { modulus_bits: 2048 },
-        Algorithm::Rsa3072 => KeyKind::Rsa { modulus_bits: 3072 },
-        Algorithm::Rsa4096 => KeyKind::Rsa { modulus_bits: 4096 },
-        _ => return Err(DeviceError::InvalidData),
-    })
+    if let Some(construction) = algorithm.composite_ml_dsa() {
+        return software_key_core::composite_ml_dsa::CompositeMlDsaPrivateKey::generate(
+            construction,
+        )
+        .map(ObjectMaterial::CompositeMlDsaKey)
+        .map_err(|_| DeviceError::InvalidData);
+    }
+    if let Some(construction) = algorithm.hybrid_kem() {
+        return HybridKemPrivateKey::generate(construction)
+            .map(ObjectMaterial::HybridKemKey)
+            .map_err(|_| DeviceError::InvalidData);
+    }
+    if let Some(curve) = algorithm.montgomery_curve() {
+        return SoftwareMontgomeryKey::generate(curve)
+            .map(ObjectMaterial::MontgomeryKey)
+            .map_err(|_| DeviceError::StorageFailed);
+    }
+    SoftwareSigningKey::generate_for_kind(algorithm.signing_key_kind()?)
+        .map(ObjectMaterial::SigningKey)
+        .map_err(|_| DeviceError::StorageFailed)
 }
 
 fn import_rsa_wrapped_key_material(
     object_type: ObjectType,
     algorithm: Algorithm,
     plaintext: &[u8],
-) -> Result<(ObjectMaterial, usize)> {
+) -> Result<ObjectMaterial> {
     match object_type {
         ObjectType::AsymmetricKey => {
             let material = asymmetric_material_from_pkcs8(algorithm, plaintext)?;
@@ -1568,19 +1480,14 @@ fn import_rsa_wrapped_key_material(
             if material.len() != logical_length {
                 return Err(DeviceError::InvalidData);
             }
-            Ok((material, logical_length))
+            Ok(material)
         }
         ObjectType::SymmetricKey => {
-            let key_length = match algorithm {
-                Algorithm::Aes128 | Algorithm::Aes192 | Algorithm::Aes256 => {
-                    algorithm.aes_key_length().unwrap()
-                }
-                _ => return Err(DeviceError::InvalidData),
-            };
+            let key_length = object_type.aes_key_length(algorithm as u8)?;
             if plaintext.len() != key_length {
                 return Err(DeviceError::WrongLength);
             }
-            Ok((ObjectMaterial::Secret(plaintext.to_vec()), key_length))
+            Ok(ObjectMaterial::Secret(plaintext.to_vec()))
         }
         _ => Err(DeviceError::InvalidData),
     }
@@ -1693,17 +1600,12 @@ fn rsa_key(object: &ObjectRecord) -> Result<&SoftwareSigningKey> {
 }
 
 fn montgomery_algorithm(algorithm: u8) -> Option<(MontgomeryCurve, ObjectIdentifier)> {
-    match Algorithm::from_byte(algorithm) {
-        Some(Algorithm::X25519) => Some((
-            MontgomeryCurve::X25519,
-            ObjectIdentifier::new_unwrap("1.3.101.110"),
-        )),
-        Some(Algorithm::X448) => Some((
-            MontgomeryCurve::X448,
-            ObjectIdentifier::new_unwrap("1.3.101.111"),
-        )),
-        _ => None,
-    }
+    let curve = Algorithm::from_byte(algorithm)?.montgomery_curve()?;
+    let oid = match curve {
+        MontgomeryCurve::X25519 => ObjectIdentifier::new_unwrap("1.3.101.110"),
+        MontgomeryCurve::X448 => ObjectIdentifier::new_unwrap("1.3.101.111"),
+    };
+    Some((curve, oid))
 }
 
 fn montgomery_key(object: &ObjectRecord) -> Result<&SoftwareMontgomeryKey> {
@@ -1797,28 +1699,23 @@ fn rsa_mgf_hash(algorithm: u8) -> Result<RsaHashAlgorithm> {
     }
 }
 
-fn hmac_length(algorithm: u8) -> Result<usize> {
-    match algorithm {
-        19 => Ok(20),
-        20 => Ok(32),
-        21 => Ok(48),
-        22 => Ok(64),
+fn hmac_hash(algorithm: u8) -> Result<HashAlgorithm> {
+    match Algorithm::from_byte(algorithm) {
+        Some(Algorithm::HmacSha1) => Ok(HashAlgorithm::Sha1),
+        Some(Algorithm::HmacSha256) => Ok(HashAlgorithm::Sha256),
+        Some(Algorithm::HmacSha384) => Ok(HashAlgorithm::Sha384),
+        Some(Algorithm::HmacSha512) => Ok(HashAlgorithm::Sha512),
         _ => Err(DeviceError::InvalidData),
     }
 }
 
 fn calculate_hmac(object: &ObjectRecord, data: &[u8]) -> Result<Vec<u8>> {
-    let ObjectMaterial::Secret(secret) = &object.material else {
-        return Err(DeviceError::InvalidData);
-    };
-    let algorithm = match object.info.algorithm {
-        19 => software_key_core::digest::HashAlgorithm::Sha1,
-        20 => software_key_core::digest::HashAlgorithm::Sha256,
-        21 => software_key_core::digest::HashAlgorithm::Sha384,
-        22 => software_key_core::digest::HashAlgorithm::Sha512,
-        _ => return Err(DeviceError::InvalidData),
-    };
-    software_key_core::digest::hmac(algorithm, secret, data).map_err(|_| DeviceError::InvalidData)
+    software_key_core::digest::hmac(
+        hmac_hash(object.info.algorithm)?,
+        object_secret(object)?,
+        data,
+    )
+    .map_err(|_| DeviceError::InvalidData)
 }
 
 fn raw_ecdh_secret(object: &ObjectRecord, peer_public: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
@@ -1876,14 +1773,6 @@ fn session_derivation_secret(objects: &SessionObjects, handle: u64) -> Result<Ze
         .secret_value()
         .map(|value| Zeroizing::new(value.to_vec()))
         .ok_or(DeviceError::InvalidData)
-}
-
-fn trim_label(label: &[u8]) -> Vec<u8> {
-    label
-        .split(|byte| *byte == 0)
-        .next()
-        .unwrap_or_default()
-        .to_vec()
 }
 
 fn valid_option_value(value: u8) -> bool {
@@ -1977,7 +1866,7 @@ fn audit_key_ids(command: CommandCode, data: &[u8]) -> (u16, u16) {
             .map(|request| (request.target.id, request.wrap_id))
             .unwrap_or_default(),
         CommandCode::ExportRsaWrapped => decode_request::<ExportRsaWrappedRequest>(data)
-            .map(|request| (request.0.target.id, request.0.wrap_id))
+            .map(|request| (request.target.id, request.wrap_id))
             .unwrap_or_default(),
         _ => {
             let mut reader = WireReader::new(data);

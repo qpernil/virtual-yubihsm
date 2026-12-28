@@ -9,22 +9,12 @@ pub(crate) const FLAG_READABLE: u8 = 1 << 0;
 pub(crate) const FLAG_DERIVE: u8 = 1 << 1;
 pub(crate) const FLAG_VERIFY: u8 = 1 << 2;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub(crate) enum SessionObjectKind {
-    GenericSecret = 1,
-    Aes = 2,
-    P256Private = 3,
-}
-
-impl SessionObjectKind {
-    pub(crate) fn from_byte(value: u8) -> Option<Self> {
-        Some(match value {
-            1 => Self::GenericSecret,
-            2 => Self::Aes,
-            3 => Self::P256Private,
-            _ => return None,
-        })
+wire_enum! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum SessionObjectKind {
+        GenericSecret = 1,
+        Aes = 2,
+        P256Private = 3,
     }
 }
 

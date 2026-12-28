@@ -1,41 +1,66 @@
 use crate::{Algorithm, Capability, CapabilitySet, DeviceError, Result};
 use serde::{Deserialize, Serialize};
 use software_key_core::{
-    software_key_agreement::{MontgomeryCurve, SoftwareMontgomeryKey},
-    software_signing::{EcCurve, EdwardsCurve, KeyKind, SoftwareSigningKey},
+    software_key_agreement::SoftwareMontgomeryKey, software_signing::SoftwareSigningKey,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const LABEL_LENGTH: usize = 40;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[repr(u8)]
-pub enum ObjectType {
-    Opaque = 0x01,
-    AuthenticationKey = 0x02,
-    AsymmetricKey = 0x03,
-    WrapKey = 0x04,
-    HmacKey = 0x05,
-    Template = 0x06,
-    OtpAeadKey = 0x07,
-    SymmetricKey = 0x08,
-    PublicWrapKey = 0x09,
+wire_enum! {
+    #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+    pub enum ObjectType {
+        Opaque = 0x01,
+        AuthenticationKey = 0x02,
+        AsymmetricKey = 0x03,
+        WrapKey = 0x04,
+        HmacKey = 0x05,
+        Template = 0x06,
+        OtpAeadKey = 0x07,
+        SymmetricKey = 0x08,
+        PublicWrapKey = 0x09,
+    }
 }
 
 impl ObjectType {
-    pub fn from_byte(value: u8) -> Option<Self> {
-        Some(match value {
-            0x01 => Self::Opaque,
-            0x02 => Self::AuthenticationKey,
-            0x03 => Self::AsymmetricKey,
-            0x04 => Self::WrapKey,
-            0x05 => Self::HmacKey,
-            0x06 => Self::Template,
-            0x07 => Self::OtpAeadKey,
-            0x08 => Self::SymmetricKey,
-            0x09 => Self::PublicWrapKey,
-            _ => return None,
-        })
+    // AES keys of the same size have distinct wire IDs for each purpose.
+    pub(crate) fn aes_key_length(self, algorithm: u8) -> Result<usize> {
+        let algorithm = Algorithm::from_byte(algorithm).ok_or(DeviceError::InvalidData)?;
+        match (self, algorithm) {
+            (Self::SymmetricKey, Algorithm::Aes128 | Algorithm::Aes192 | Algorithm::Aes256)
+            | (
+                Self::WrapKey,
+                Algorithm::Aes128CcmWrap | Algorithm::Aes192CcmWrap | Algorithm::Aes256CcmWrap,
+            )
+            | (
+                Self::OtpAeadKey,
+                Algorithm::Aes128YubicoOtp
+                | Algorithm::Aes192YubicoOtp
+                | Algorithm::Aes256YubicoOtp,
+            ) => algorithm.aes_key_length().ok_or(DeviceError::InvalidData),
+            _ => Err(DeviceError::InvalidData),
+        }
+    }
+
+    pub(crate) fn info_length(self, algorithm: u8, material_len: usize) -> Result<usize> {
+        match self {
+            ObjectType::AuthenticationKey | ObjectType::PublicWrapKey => Ok(material_len + 8),
+            ObjectType::AsymmetricKey => Algorithm::from_byte(algorithm)
+                .and_then(Algorithm::asymmetric_object_length)
+                .ok_or(DeviceError::InvalidData),
+            ObjectType::WrapKey => match Algorithm::from_byte(algorithm) {
+                Some(algorithm) if algorithm.is_rsa_key() => algorithm
+                    .asymmetric_object_length()
+                    .and_then(|length| length.checked_add(8))
+                    .ok_or(DeviceError::InvalidData),
+                _ => self.aes_key_length(algorithm).map(|_| material_len + 8),
+            },
+            ObjectType::HmacKey => Algorithm::from_byte(algorithm)
+                .and_then(Algorithm::hmac_object_length)
+                .ok_or(DeviceError::InvalidData),
+            ObjectType::OtpAeadKey => Ok(material_len + 4),
+            _ => Ok(material_len),
+        }
     }
 
     pub fn deletion_capability(self) -> Capability {
@@ -74,6 +99,12 @@ pub struct ObjectInfo {
 }
 
 impl ObjectInfo {
+    fn stores_private_key(&self) -> bool {
+        self.object_type == ObjectType::AsymmetricKey
+            || self.object_type == ObjectType::WrapKey
+                && Algorithm::from_byte(self.algorithm).is_some_and(Algorithm::is_rsa_key)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.id == 0 || self.id == u16::MAX {
             return Err(DeviceError::InvalidId);
@@ -159,14 +190,8 @@ impl ObjectMaterial {
             | Self::Secret(value)
             | Self::Opaque(value)
             | Self::Public(value) => value.len(),
-            Self::SigningKey(key) => match key.key_kind() {
-                KeyKind::Ec(curve) => ec_private_length(curve),
-                KeyKind::Edwards(curve) => curve.private_key_length(),
-                KeyKind::Rsa { modulus_bits } => modulus_bits / 8,
-                // Logical protocol size, independent of the retained encoding.
-                KeyKind::MlDsa(_) => 32,
-            },
-            Self::MontgomeryKey(key) => key.serialized().len(),
+            Self::SigningKey(key) => crate::algorithm::signing_key_length(key.key_kind()),
+            Self::MontgomeryKey(key) => crate::algorithm::montgomery_key_length(key.curve()),
             Self::MlKemKey(_) => 64,
             Self::HybridKemKey(_) => 32,
             Self::CompositeMlDsaKey(key) => key.construction().private_key_length(),
@@ -348,12 +373,7 @@ impl ObjectRecord {
             StoredObjectMaterial::Authentication(value) => {
                 ObjectMaterial::Authentication(value.clone())
             }
-            StoredObjectMaterial::Secret(value)
-                if stored.info.object_type == ObjectType::AsymmetricKey
-                    || stored.info.object_type == ObjectType::WrapKey
-                        && Algorithm::from_byte(stored.info.algorithm)
-                            .is_some_and(Algorithm::is_rsa_key) =>
-            {
+            StoredObjectMaterial::Secret(value) if stored.info.stores_private_key() => {
                 typed_private_material(&stored.info, value)?
             }
             StoredObjectMaterial::Secret(value) => ObjectMaterial::Secret(value.clone()),
@@ -375,38 +395,16 @@ impl ObjectRecord {
         let ObjectMaterial::Secret(value) = &self.material else {
             return Ok(());
         };
-        if self.info.object_type == ObjectType::AsymmetricKey
-            || self.info.object_type == ObjectType::WrapKey
-                && Algorithm::from_byte(self.info.algorithm).is_some_and(Algorithm::is_rsa_key)
-        {
+        if self.info.stores_private_key() {
             self.material = typed_private_material(&self.info, value)?;
         }
         Ok(())
     }
 
     pub fn expected_info_length(&self) -> Result<usize> {
-        match self.info.object_type {
-            ObjectType::AuthenticationKey => Ok(self.material.len() + 8),
-            ObjectType::AsymmetricKey => Algorithm::from_byte(self.info.algorithm)
-                .and_then(Algorithm::asymmetric_object_length)
-                .ok_or(DeviceError::InvalidData),
-            ObjectType::WrapKey => match Algorithm::from_byte(self.info.algorithm) {
-                Some(algorithm) if algorithm.is_rsa_key() => algorithm
-                    .asymmetric_object_length()
-                    .and_then(|length| length.checked_add(8))
-                    .ok_or(DeviceError::InvalidData),
-                Some(
-                    Algorithm::Aes128CcmWrap | Algorithm::Aes192CcmWrap | Algorithm::Aes256CcmWrap,
-                ) => Ok(self.material.len() + 8),
-                _ => Err(DeviceError::InvalidData),
-            },
-            ObjectType::HmacKey => Algorithm::from_byte(self.info.algorithm)
-                .and_then(Algorithm::hmac_object_length)
-                .ok_or(DeviceError::InvalidData),
-            ObjectType::OtpAeadKey => Ok(self.material.len() + 4),
-            ObjectType::PublicWrapKey => Ok(self.material.len() + 8),
-            _ => Ok(self.material.len()),
-        }
+        self.info
+            .object_type
+            .info_length(self.info.algorithm, self.material.len())
     }
 
     pub fn normalize_info_length(&mut self) -> Result<()> {
@@ -420,13 +418,7 @@ impl ObjectRecord {
     pub fn validate(&self) -> Result<()> {
         self.info.validate()?;
         let algorithm = Algorithm::from_byte(self.info.algorithm);
-        let stores_private_asymmetric_key = matches!(
-            self.info.object_type,
-            ObjectType::AsymmetricKey | ObjectType::WrapKey
-        ) && algorithm.is_some_and(|algorithm| {
-            matches!(self.info.object_type, ObjectType::AsymmetricKey) || algorithm.is_rsa_key()
-        });
-        if stores_private_asymmetric_key
+        if self.info.stores_private_key()
             && algorithm.and_then(Algorithm::asymmetric_key_length) != Some(self.material.len())
         {
             return Err(DeviceError::InvalidData);
@@ -440,6 +432,27 @@ impl ObjectRecord {
 
 fn typed_private_material(info: &ObjectInfo, encoded: &[u8]) -> Result<ObjectMaterial> {
     let algorithm = Algorithm::from_byte(info.algorithm).ok_or(DeviceError::InvalidData)?;
+    if !algorithm.is_rsa_key() {
+        return decode_non_rsa_private_key(algorithm, encoded);
+    }
+    let expected = algorithm
+        .asymmetric_key_length()
+        .ok_or(DeviceError::InvalidData)?;
+    if encoded.len() != expected || expected % 2 != 0 {
+        return Err(DeviceError::InvalidData);
+    }
+    let (p, q) = encoded.split_at(expected / 2);
+    SoftwareSigningKey::restore_rsa_primes(p, q, &[1, 0, 1])
+        .map(ObjectMaterial::SigningKey)
+        .map_err(|_| DeviceError::InvalidData)
+}
+
+// RSA has distinct import and trusted restoration policies. The remaining
+// algorithms use the same typed decoders for both sources.
+pub(crate) fn decode_non_rsa_private_key(
+    algorithm: Algorithm,
+    encoded: &[u8],
+) -> Result<ObjectMaterial> {
     if let Some(parameters) = algorithm.ml_kem() {
         return software_key_core::post_quantum::MlKemPrivateKey::from_serialized(
             parameters, encoded,
@@ -463,62 +476,14 @@ fn typed_private_material(info: &ObjectInfo, encoded: &[u8]) -> Result<ObjectMat
         .map(ObjectMaterial::HybridKemKey)
         .map_err(|_| DeviceError::InvalidData);
     }
-    if matches!(algorithm, Algorithm::X25519 | Algorithm::X448) {
-        let curve = if algorithm == Algorithm::X25519 {
-            MontgomeryCurve::X25519
-        } else {
-            MontgomeryCurve::X448
-        };
+    if let Some(curve) = algorithm.montgomery_curve() {
         return SoftwareMontgomeryKey::from_serialized(curve, encoded)
             .map(ObjectMaterial::MontgomeryKey)
             .map_err(|_| DeviceError::InvalidData);
     }
-    let key = if algorithm.is_rsa_key() {
-        let expected = algorithm
-            .asymmetric_key_length()
-            .ok_or(DeviceError::InvalidData)?;
-        if encoded.len() != expected || expected % 2 != 0 {
-            return Err(DeviceError::InvalidData);
-        }
-        let (p, q) = encoded.split_at(expected / 2);
-        SoftwareSigningKey::restore_rsa_primes(p, q, &[1, 0, 1])
-    } else {
-        SoftwareSigningKey::from_serialized_for_kind(key_kind(algorithm)?, encoded)
-    }
-    .map_err(|_| DeviceError::InvalidData)?;
-    Ok(ObjectMaterial::SigningKey(key))
-}
-
-fn key_kind(algorithm: Algorithm) -> Result<KeyKind> {
-    if let Some(parameters) = algorithm.ml_dsa() {
-        return Ok(KeyKind::MlDsa(parameters));
-    }
-    Ok(match algorithm {
-        Algorithm::EcP224 => KeyKind::Ec(EcCurve::P224),
-        Algorithm::EcP256 => KeyKind::Ec(EcCurve::P256),
-        Algorithm::EcP384 => KeyKind::Ec(EcCurve::P384),
-        Algorithm::EcP521 => KeyKind::Ec(EcCurve::P521),
-        Algorithm::EcK256 => KeyKind::Ec(EcCurve::Secp256k1),
-        Algorithm::EcBrainpoolP256 => KeyKind::Ec(EcCurve::BrainpoolP256),
-        Algorithm::EcBrainpoolP384 => KeyKind::Ec(EcCurve::BrainpoolP384),
-        Algorithm::EcBrainpoolP512 => KeyKind::Ec(EcCurve::BrainpoolP512),
-        Algorithm::Ed25519 => KeyKind::Edwards(EdwardsCurve::Ed25519),
-        Algorithm::Ed448 => KeyKind::Edwards(EdwardsCurve::Ed448),
-        Algorithm::Rsa2048 => KeyKind::Rsa { modulus_bits: 2048 },
-        Algorithm::Rsa3072 => KeyKind::Rsa { modulus_bits: 3072 },
-        Algorithm::Rsa4096 => KeyKind::Rsa { modulus_bits: 4096 },
-        _ => return Err(DeviceError::InvalidData),
-    })
-}
-
-const fn ec_private_length(curve: EcCurve) -> usize {
-    match curve {
-        EcCurve::P224 => 28,
-        EcCurve::P256 | EcCurve::Secp256k1 | EcCurve::BrainpoolP256 => 32,
-        EcCurve::P384 | EcCurve::BrainpoolP384 => 48,
-        EcCurve::P521 => 66,
-        EcCurve::BrainpoolP512 => 64,
-    }
+    SoftwareSigningKey::from_serialized_for_kind(algorithm.signing_key_kind()?, encoded)
+        .map(ObjectMaterial::SigningKey)
+        .map_err(|_| DeviceError::InvalidData)
 }
 
 fn left_pad(value: &[u8], length: usize) -> Result<Vec<u8>> {
@@ -528,6 +493,34 @@ fn left_pad(value: &[u8], length: usize) -> Result<Vec<u8>> {
     let mut padded = vec![0; length];
     padded[length - value.len()..].copy_from_slice(value);
     Ok(padded)
+}
+
+#[test]
+fn aes_key_lengths_are_specific_to_object_type() {
+    use Algorithm::*;
+    let groups = [
+        (ObjectType::SymmetricKey, [Aes128, Aes192, Aes256]),
+        (
+            ObjectType::WrapKey,
+            [Aes128CcmWrap, Aes192CcmWrap, Aes256CcmWrap],
+        ),
+        (
+            ObjectType::OtpAeadKey,
+            [Aes128YubicoOtp, Aes192YubicoOtp, Aes256YubicoOtp],
+        ),
+    ];
+    for (purpose, algorithms) in groups {
+        for (algorithm, length) in algorithms.into_iter().zip([16, 24, 32]) {
+            for (object_type, _) in groups {
+                let expected = if object_type == purpose {
+                    Ok(length)
+                } else {
+                    Err(DeviceError::InvalidData)
+                };
+                assert_eq!(object_type.aes_key_length(algorithm as u8), expected);
+            }
+        }
+    }
 }
 
 #[test]

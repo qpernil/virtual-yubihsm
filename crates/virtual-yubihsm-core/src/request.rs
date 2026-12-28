@@ -1,5 +1,6 @@
 use crate::{
     CapabilitySet, DeviceError, ObjectInfo, ObjectKey, ObjectType, Result, SessionObjectCommand,
+    object::LABEL_LENGTH,
     session_object::SessionObjectKind,
     wire::{Decode, Reader},
 };
@@ -105,8 +106,7 @@ id_remainder_requests!(
     VerifyHmacRequest => signature_and_message,
     WrapDataRequest => plaintext,
     UnwrapDataRequest => wrapped,
-    EncryptEcbRequest => plaintext,
-    DecryptEcbRequest => ciphertext,
+    AesEcbRequest => input,
 );
 
 #[derive(Default)]
@@ -135,7 +135,7 @@ impl Decode<'_> for ObjectFilters {
                     filters.capabilities = Some(CapabilitySet::from_bytes(*reader.read_array()?));
                 }
                 5 => filters.algorithm = Some(reader.read_u8()?),
-                6 => filters.label = Some(trim_label(reader.read_array::<40>()?)),
+                6 => filters.label = Some(trim_label(reader.read_array::<LABEL_LENGTH>()?)),
                 _ => return Err(DeviceError::InvalidData),
             }
         }
@@ -165,7 +165,7 @@ impl ObjectFilters {
     }
 }
 
-fn trim_label(label: &[u8]) -> Vec<u8> {
+pub(crate) fn trim_label(label: &[u8]) -> Vec<u8> {
     label
         .split(|byte| *byte == 0)
         .next()
@@ -232,20 +232,6 @@ impl<'a> Decode<'a> for SessionEnvelopeRequest<'a> {
     }
 }
 
-macro_rules! session_envelope_requests {
-    ($($name:ident),+ $(,)?) => {$(
-        #[derive(Clone, Copy, Debug)]
-        pub(crate) struct $name<'a>(pub(crate) SessionEnvelopeRequest<'a>);
-        impl<'a> Decode<'a> for $name<'a> {
-            fn decode(reader: &mut Reader<'a>) -> Result<Self> {
-                Ok(Self(SessionEnvelopeRequest::decode(reader)?))
-            }
-        }
-    )+};
-}
-
-session_envelope_requests!(AuthenticateSessionRequest, SessionMessageRequest);
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ObjectKeyRequest {
     pub(crate) key: ObjectKey,
@@ -261,20 +247,6 @@ impl Decode<'_> for ObjectKeyRequest {
         })
     }
 }
-
-macro_rules! object_key_requests {
-    ($($name:ident),+ $(,)?) => {$(
-        #[derive(Clone, Copy, Debug)]
-        pub(crate) struct $name(pub(crate) ObjectKeyRequest);
-        impl Decode<'_> for $name {
-            fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-                Ok(Self(ObjectKeyRequest::decode(reader)?))
-            }
-        }
-    )+};
-}
-
-object_key_requests!(GetObjectInfoRequest, DeleteObjectRequest);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GetPublicKeyRequest {
@@ -311,7 +283,7 @@ impl<'a> Decode<'a> for SetOptionRequest<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ObjectHeader<'a> {
     pub(crate) requested_id: u16,
-    pub(crate) label: &'a [u8; 40],
+    pub(crate) label: &'a [u8; LABEL_LENGTH],
     pub(crate) domains: u16,
     pub(crate) capabilities: CapabilitySet,
     pub(crate) algorithm: u8,
@@ -329,31 +301,20 @@ impl<'a> Decode<'a> for ObjectHeader<'a> {
     }
 }
 
-macro_rules! object_requests {
-    ($($name:ident),+ $(,)?) => {$(
-        #[derive(Clone, Copy, Debug)]
-        pub(crate) struct $name<'a> {
-            pub(crate) header: ObjectHeader<'a>,
-            pub(crate) material: &'a [u8],
-        }
-        impl<'a> Decode<'a> for $name<'a> {
-            fn decode(reader: &mut Reader<'a>) -> Result<Self> {
-                Ok(Self { header: ObjectHeader::decode(reader)?, material: reader.read_remainder() })
-            }
-        }
-    )+};
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ObjectRequest<'a> {
+    pub(crate) header: ObjectHeader<'a>,
+    pub(crate) material: &'a [u8],
 }
 
-object_requests!(
-    PutOpaqueRequest,
-    PutAsymmetricKeyRequest,
-    GenerateAsymmetricKeyRequest,
-    PutHmacKeyRequest,
-    GenerateHmacKeyRequest,
-    PutSymmetricKeyRequest,
-    GenerateSymmetricKeyRequest,
-    PutTemplateRequest,
-);
+impl<'a> Decode<'a> for ObjectRequest<'a> {
+    fn decode(reader: &mut Reader<'a>) -> Result<Self> {
+        Ok(Self {
+            header: ObjectHeader::decode(reader)?,
+            material: reader.read_remainder(),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DelegatedObjectRequest<'a> {
@@ -372,25 +333,6 @@ impl<'a> Decode<'a> for DelegatedObjectRequest<'a> {
     }
 }
 
-macro_rules! delegated_object_requests {
-    ($($name:ident),+ $(,)?) => {$(
-        #[derive(Clone, Copy, Debug)]
-        pub(crate) struct $name<'a>(pub(crate) DelegatedObjectRequest<'a>);
-        impl<'a> Decode<'a> for $name<'a> {
-            fn decode(reader: &mut Reader<'a>) -> Result<Self> {
-                Ok(Self(DelegatedObjectRequest::decode(reader)?))
-            }
-        }
-    )+};
-}
-
-delegated_object_requests!(
-    PutAuthenticationKeyRequest,
-    PutWrapKeyRequest,
-    GenerateWrapKeyRequest,
-    PutPublicWrapKeyRequest,
-);
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OtpAeadKeyRequest<'a> {
     pub(crate) header: ObjectHeader<'a>,
@@ -407,18 +349,6 @@ impl<'a> Decode<'a> for OtpAeadKeyRequest<'a> {
         })
     }
 }
-
-macro_rules! otp_key_requests {
-    ($($name:ident),+ $(,)?) => {$(
-        #[derive(Clone, Copy, Debug)]
-        pub(crate) struct $name<'a>(pub(crate) OtpAeadKeyRequest<'a>);
-        impl<'a> Decode<'a> for $name<'a> {
-            fn decode(reader: &mut Reader<'a>) -> Result<Self> { Ok(Self(OtpAeadKeyRequest::decode(reader)?)) }
-        }
-    )+};
-}
-
-otp_key_requests!(PutOtpAeadKeyRequest, GenerateOtpAeadKeyRequest);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SignPssRequest<'a> {
@@ -586,18 +516,6 @@ impl<'a> Decode<'a> for AesCbcRequest<'a> {
     }
 }
 
-macro_rules! aes_cbc_requests {
-    ($($name:ident),+ $(,)?) => {$(
-        #[derive(Clone, Copy, Debug)]
-        pub(crate) struct $name<'a>(pub(crate) AesCbcRequest<'a>);
-        impl<'a> Decode<'a> for $name<'a> {
-            fn decode(reader: &mut Reader<'a>) -> Result<Self> { Ok(Self(AesCbcRequest::decode(reader)?)) }
-        }
-    )+};
-}
-
-aes_cbc_requests!(EncryptCbcRequest, DecryptCbcRequest);
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExportWrappedRequest {
     pub(crate) wrap_id: u16,
@@ -720,7 +638,7 @@ impl<'a> Decode<'a> for ChangeAuthenticationKeyRequest<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ExportRsaWrappedFields<'a> {
+pub(crate) struct ExportRsaWrappedRequest<'a> {
     pub(crate) wrap_id: u16,
     pub(crate) target: ObjectKey,
     pub(crate) aes_algorithm: u8,
@@ -729,7 +647,7 @@ pub(crate) struct ExportRsaWrappedFields<'a> {
     pub(crate) label_hash: &'a [u8],
 }
 
-impl<'a> Decode<'a> for ExportRsaWrappedFields<'a> {
+impl<'a> Decode<'a> for ExportRsaWrappedRequest<'a> {
     fn decode(reader: &mut Reader<'a>) -> Result<Self> {
         let wrap_id = reader.read_u16()?;
         let object_type =
@@ -745,18 +663,6 @@ impl<'a> Decode<'a> for ExportRsaWrappedFields<'a> {
         })
     }
 }
-
-macro_rules! export_rsa_requests {
-    ($($name:ident),+ $(,)?) => {$(
-        #[derive(Clone, Copy, Debug)]
-        pub(crate) struct $name<'a>(pub(crate) ExportRsaWrappedFields<'a>);
-        impl<'a> Decode<'a> for $name<'a> {
-            fn decode(reader: &mut Reader<'a>) -> Result<Self> { Ok(Self(ExportRsaWrappedFields::decode(reader)?)) }
-        }
-    )+};
-}
-
-export_rsa_requests!(GetRsaWrappedKeyRequest, ExportRsaWrappedRequest);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ImportRsaWrappedRequest<'a> {
@@ -781,11 +687,7 @@ impl<'a> Decode<'a> for ImportRsaWrappedRequest<'a> {
 pub(crate) struct PutRsaWrappedKeyRequest<'a> {
     pub(crate) wrap_id: u16,
     pub(crate) object_type: ObjectType,
-    pub(crate) requested_id: u16,
-    pub(crate) label: &'a [u8; 40],
-    pub(crate) domains: u16,
-    pub(crate) capabilities: CapabilitySet,
-    pub(crate) algorithm: u8,
+    pub(crate) header: ObjectHeader<'a>,
     pub(crate) oaep_hash: u8,
     pub(crate) mgf_hash: u8,
     pub(crate) wrapped_and_label: &'a [u8],
@@ -797,11 +699,7 @@ impl<'a> Decode<'a> for PutRsaWrappedKeyRequest<'a> {
             wrap_id: reader.read_u16()?,
             object_type: ObjectType::from_byte(reader.read_u8()?)
                 .ok_or(DeviceError::InvalidData)?,
-            requested_id: reader.read_u16()?,
-            label: reader.read_array()?,
-            domains: reader.read_u16()?,
-            capabilities: CapabilitySet::from_bytes(*reader.read_array()?),
-            algorithm: reader.read_u8()?,
+            header: ObjectHeader::decode(reader)?,
             oaep_hash: reader.read_u8()?,
             mgf_hash: reader.read_u8()?,
             wrapped_and_label: reader.read_remainder(),
@@ -1039,7 +937,7 @@ impl<'a> Decode<'a> for VerifySessionCmacRequest<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeriveEcdhKdfRequest, PutOpaqueRequest, SetOptionRequest};
+    use super::{DeriveEcdhKdfRequest, ObjectRequest, SetOptionRequest};
     use crate::{CapabilitySet, DeviceError, wire::decode};
 
     #[test]
@@ -1054,7 +952,7 @@ mod tests {
             assert!(crate::Frame::parse(&encoded[..encoded.len() - 1]).is_err());
             let _ = decode::<SetOptionRequest>(&bytes);
             let _ = decode::<DeriveEcdhKdfRequest>(&bytes);
-            let _ = decode::<PutOpaqueRequest>(&bytes);
+            let _ = decode::<ObjectRequest>(&bytes);
             if let Ok(request) = decode::<super::SignEcdsaRequest>(&bytes) {
                 assert_eq!(request.id.to_be_bytes(), bytes[..2]);
                 assert_eq!(request.digest, &bytes[2..]);
@@ -1074,7 +972,7 @@ mod tests {
         encoded.push(30);
         encoded.extend_from_slice(b"payload");
 
-        let request = decode::<PutOpaqueRequest>(&encoded).unwrap();
+        let request = decode::<ObjectRequest>(&encoded).unwrap();
         assert_eq!(request.header.requested_id, 0x1234);
         assert_eq!(request.header.label, &[b'l'; 40]);
         assert_eq!(request.header.domains, 0x8001);

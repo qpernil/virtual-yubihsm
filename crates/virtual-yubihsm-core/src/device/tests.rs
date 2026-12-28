@@ -168,6 +168,22 @@ fn wrapped_test_record(
     record
 }
 
+fn object_header(
+    id: u16,
+    label: &[u8],
+    domains: u16,
+    capabilities: CapabilitySet,
+    algorithm: u8,
+) -> Vec<u8> {
+    let mut data = id.to_be_bytes().to_vec();
+    data.extend_from_slice(label);
+    data.resize(42, 0);
+    data.extend_from_slice(&domains.to_be_bytes());
+    data.extend_from_slice(&capabilities.to_bytes());
+    data.push(algorithm);
+    data
+}
+
 fn put_opaque_request(id: u16, domains: u16, capabilities: CapabilitySet) -> Frame {
     put_opaque_request_with_payload(id, domains, capabilities, b"payload")
 }
@@ -178,13 +194,7 @@ fn put_opaque_request_with_payload(
     capabilities: CapabilitySet,
     payload: &[u8],
 ) -> Frame {
-    let mut data = Vec::new();
-    data.extend_from_slice(&id.to_be_bytes());
-    data.extend_from_slice(b"state");
-    data.resize(42, 0);
-    data.extend_from_slice(&domains.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(OPAQUE_DATA_ALGORITHM);
+    let mut data = object_header(id, b"state", domains, capabilities, OPAQUE_DATA_ALGORITHM);
     data.extend_from_slice(payload);
     Frame::new(CommandCode::PutOpaque as u8, data).unwrap()
 }
@@ -196,13 +206,13 @@ fn put_authentication_key_request(
     delegated_capabilities: CapabilitySet,
     key: &[u8],
 ) -> Frame {
-    let mut data = Vec::new();
-    data.extend_from_slice(&id.to_be_bytes());
-    data.extend_from_slice(b"session auth");
-    data.resize(42, 0);
-    data.extend_from_slice(&domains.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(AUTHENTICATION_ALGORITHM_AES128_YUBICO);
+    let mut data = object_header(
+        id,
+        b"session auth",
+        domains,
+        capabilities,
+        AUTHENTICATION_ALGORITHM_AES128_YUBICO,
+    );
     data.extend_from_slice(&delegated_capabilities.to_bytes());
     data.extend_from_slice(key);
     Frame::new(CommandCode::PutAuthenticationKey as u8, data).unwrap()
@@ -215,13 +225,13 @@ fn put_asymmetric_authentication_key_request(
     delegated_capabilities: CapabilitySet,
     public_key: &[u8],
 ) -> Frame {
-    let mut data = Vec::new();
-    data.extend_from_slice(&id.to_be_bytes());
-    data.extend_from_slice(b"asymmetric auth");
-    data.resize(42, 0);
-    data.extend_from_slice(&domains.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(AUTHENTICATION_ALGORITHM_EC_P256);
+    let mut data = object_header(
+        id,
+        b"asymmetric auth",
+        domains,
+        capabilities,
+        AUTHENTICATION_ALGORITHM_EC_P256,
+    );
     data.extend_from_slice(&delegated_capabilities.to_bytes());
     data.extend_from_slice(public_key);
     Frame::new(CommandCode::PutAuthenticationKey as u8, data).unwrap()
@@ -239,13 +249,7 @@ fn put_asymmetric_key_request(
     algorithm: Algorithm,
     private_key: &[u8],
 ) -> Frame {
-    let mut data = Vec::new();
-    data.extend_from_slice(&id.to_be_bytes());
-    data.extend_from_slice(b"private key");
-    data.resize(42, 0);
-    data.extend_from_slice(&domains.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(algorithm as u8);
+    let mut data = object_header(id, b"private key", domains, capabilities, algorithm as u8);
     data.extend_from_slice(private_key);
     Frame::new(CommandCode::PutAsymmetricKey as u8, data).unwrap()
 }
@@ -256,13 +260,7 @@ fn generate_asymmetric_key_request(
     capabilities: CapabilitySet,
     algorithm: u8,
 ) -> Frame {
-    let mut data = Vec::new();
-    data.extend_from_slice(&id.to_be_bytes());
-    data.extend_from_slice(b"signing key");
-    data.resize(42, 0);
-    data.extend_from_slice(&domains.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(algorithm);
+    let data = object_header(id, b"signing key", domains, capabilities, algorithm);
     Frame::new(CommandCode::GenerateAsymmetricKey as u8, data).unwrap()
 }
 
@@ -273,13 +271,7 @@ fn put_symmetric_key_request(
     algorithm: Algorithm,
     key: &[u8],
 ) -> Frame {
-    let mut data = Vec::new();
-    data.extend_from_slice(&id.to_be_bytes());
-    data.extend_from_slice(b"symmetric key");
-    data.resize(42, 0);
-    data.extend_from_slice(&domains.to_be_bytes());
-    data.extend_from_slice(&capabilities.to_bytes());
-    data.push(algorithm as u8);
+    let mut data = object_header(id, b"symmetric key", domains, capabilities, algorithm as u8);
     data.extend_from_slice(key);
     Frame::new(CommandCode::PutSymmetricKey as u8, data).unwrap()
 }

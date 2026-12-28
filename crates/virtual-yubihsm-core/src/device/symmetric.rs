@@ -7,18 +7,8 @@ impl Device {
         data: &[u8],
         encrypt: bool,
     ) -> Result<Vec<u8>> {
-        let (id, input) = if encrypt {
-            let request = decode_request::<EncryptEcbRequest>(data)?;
-            (request.id, request.plaintext)
-        } else {
-            let request = decode_request::<DecryptEcbRequest>(data)?;
-            (request.id, request.ciphertext)
-        };
-        if input.len() < AES_BLOCK_SIZE || !input.len().is_multiple_of(AES_BLOCK_SIZE) {
-            return Err(DeviceError::WrongLength);
-        }
-        let object = self.symmetric_object(authorization, id)?;
-        let key = object_secret(object)?;
+        let AesEcbRequest { id, input } = decode_request(data)?;
+        let key = self.aes_block_key(authorization, id, input)?;
         let result = if encrypt {
             encrypt_aes_ecb(key, input)
         } else {
@@ -33,20 +23,8 @@ impl Device {
         data: &[u8],
         encrypt: bool,
     ) -> Result<Vec<u8>> {
-        let request = if encrypt {
-            decode_request::<EncryptCbcRequest>(data)?.0
-        } else {
-            decode_request::<DecryptCbcRequest>(data)?.0
-        };
-        if request.input.len() < AES_BLOCK_SIZE
-            || !request.input.len().is_multiple_of(AES_BLOCK_SIZE)
-        {
-            return Err(DeviceError::WrongLength);
-        }
-        let object = self.symmetric_object(authorization, request.id)?;
-        let key = object_secret(object)?;
-        let iv = request.iv;
-        let input = request.input;
+        let AesCbcRequest { id, iv, input } = decode_request(data)?;
+        let key = self.aes_block_key(authorization, id, input)?;
         let result = if encrypt {
             encrypt_aes_cbc(key, iv, input)
         } else {
@@ -55,26 +33,25 @@ impl Device {
         result.map_err(|_| DeviceError::InvalidData)
     }
 
+    fn aes_block_key(
+        &self,
+        authorization: SessionAuthorization,
+        id: u16,
+        input: &[u8],
+    ) -> Result<&[u8]> {
+        if input.is_empty() || !input.len().is_multiple_of(AES_BLOCK_SIZE) {
+            return Err(DeviceError::WrongLength);
+        }
+        object_secret(self.symmetric_object(authorization, id)?)
+    }
+
     pub(super) fn symmetric_object(
         &self,
         authorization: SessionAuthorization,
         id: u16,
     ) -> Result<&ObjectRecord> {
-        let object = self
-            .objects
-            .get(&ObjectKey {
-                object_type: ObjectType::SymmetricKey,
-                id,
-            })
-            .ok_or(DeviceError::ObjectNotFound)?;
-        authorization.require_visible(&object.info)?;
-        self.require_algorithm_enabled(object.info.algorithm)?;
-        if !matches!(
-            Algorithm::from_byte(object.info.algorithm),
-            Some(Algorithm::Aes128 | Algorithm::Aes192 | Algorithm::Aes256)
-        ) {
-            return Err(DeviceError::InvalidData);
-        }
+        let object = self.enabled_key(authorization, ObjectType::SymmetricKey, id)?;
+        ObjectType::SymmetricKey.aes_key_length(object.info.algorithm)?;
         Ok(object)
     }
 
@@ -84,50 +61,26 @@ impl Device {
         data: &[u8],
         generate: bool,
     ) -> Result<Vec<u8>> {
-        let request = if generate {
-            decode_request::<GenerateOtpAeadKeyRequest>(data)?.0
-        } else {
-            decode_request::<PutOtpAeadKeyRequest>(data)?.0
-        };
+        let request = decode_request::<OtpAeadKeyRequest>(data)?;
         if generate && !request.material.is_empty() {
             return Err(DeviceError::WrongLength);
         }
         let header = request.header;
-        let algorithm = Algorithm::from_byte(header.algorithm).ok_or(DeviceError::InvalidData)?;
-        self.require_algorithm_enabled(algorithm as u8)?;
-        let key_length = match algorithm {
-            Algorithm::Aes128YubicoOtp
-            | Algorithm::Aes192YubicoOtp
-            | Algorithm::Aes256YubicoOtp => algorithm.aes_key_length().unwrap(),
-            _ => return Err(DeviceError::InvalidData),
-        };
-        let key = if generate {
-            let mut key = vec![0; key_length];
-            getrandom::fill(&mut key).map_err(|_| DeviceError::StorageFailed)?;
-            key
-        } else {
-            if request.material.len() != key_length {
-                return Err(DeviceError::WrongLength);
-            }
-            request.material.to_vec()
-        };
-        let id = self.resolve_id(ObjectType::OtpAeadKey, header.requested_id)?;
+        self.require_algorithm_enabled(header.algorithm)?;
+        let key_length = ObjectType::OtpAeadKey.aes_key_length(header.algorithm)?;
+        let key = secret_key_material(generate, request.material, key_length)?;
+        let info = self.new_object_info(
+            header,
+            ObjectType::OtpAeadKey,
+            key_length,
+            generate,
+            CapabilitySet::NONE,
+        )?;
+        let id = info.id;
         let capability = if generate {
             Capability::GenerateOtpAeadKey
         } else {
             Capability::PutOtpAeadKey
-        };
-        let info = ObjectInfo {
-            capabilities: header.capabilities,
-            id,
-            length: (key_length + 4) as u16,
-            domains: header.domains,
-            object_type: ObjectType::OtpAeadKey,
-            algorithm: algorithm as u8,
-            sequence: 0,
-            origin: if generate { 1 } else { 2 },
-            label: trim_label(header.label),
-            delegated_capabilities: CapabilitySet::NONE,
         };
         authorization.authorize_create(&info, capability)?;
         let record = ObjectRecord {
@@ -137,7 +90,6 @@ impl Device {
                 key,
             },
         };
-        record.validate()?;
         self.write_object(record)?;
         Ok(id.to_be_bytes().to_vec())
     }
@@ -192,16 +144,7 @@ impl Device {
     }
 
     fn otp_aead_key(&self, authorization: SessionAuthorization, id: u16) -> Result<&ObjectRecord> {
-        let object = self
-            .objects
-            .get(&ObjectKey {
-                object_type: ObjectType::OtpAeadKey,
-                id,
-            })
-            .ok_or(DeviceError::ObjectNotFound)?;
-        authorization.require_visible(&object.info)?;
-        self.require_algorithm_enabled(object.info.algorithm)?;
-        Ok(object)
+        self.enabled_key(authorization, ObjectType::OtpAeadKey, id)
     }
 
     pub(super) fn put_template(
@@ -209,7 +152,7 @@ impl Device {
         authorization: SessionAuthorization,
         data: &[u8],
     ) -> Result<Vec<u8>> {
-        let request = decode_request::<PutTemplateRequest>(data)?;
+        let request = decode_request::<ObjectRequest>(data)?;
         let header = request.header;
         if request.material.is_empty() {
             return Err(DeviceError::WrongLength);
@@ -219,28 +162,19 @@ impl Device {
         }
         self.require_algorithm_enabled(header.algorithm)?;
         let material = request.material.to_vec();
-        let id = self.resolve_id(ObjectType::Template, header.requested_id)?;
-        let info = ObjectInfo {
-            capabilities: header.capabilities,
-            id,
-            length: material
-                .len()
-                .try_into()
-                .map_err(|_| DeviceError::WrongLength)?,
-            domains: header.domains,
-            object_type: ObjectType::Template,
-            algorithm: header.algorithm,
-            sequence: 0,
-            origin: 2,
-            label: trim_label(header.label),
-            delegated_capabilities: CapabilitySet::NONE,
-        };
+        let info = self.new_object_info(
+            header,
+            ObjectType::Template,
+            material.len(),
+            false,
+            CapabilitySet::NONE,
+        )?;
+        let id = info.id;
         authorization.authorize_create(&info, Capability::PutTemplate)?;
         let record = ObjectRecord {
             info,
             material: ObjectMaterial::Opaque(material),
         };
-        record.validate()?;
         self.write_object(record)?;
         Ok(id.to_be_bytes().to_vec())
     }
@@ -277,7 +211,7 @@ impl Device {
     ) -> Result<Vec<u8>> {
         let request = decode_request::<VerifyHmacRequest>(data)?;
         let object = self.hmac_object(authorization, request.id)?;
-        let signature_length = hmac_length(object.info.algorithm)?;
+        let signature_length = hmac_hash(object.info.algorithm)?.output_length();
         if request.signature_and_message.len() < signature_length {
             return Err(DeviceError::WrongLength);
         }
@@ -289,15 +223,6 @@ impl Device {
     }
 
     fn hmac_object(&self, authorization: SessionAuthorization, id: u16) -> Result<&ObjectRecord> {
-        let object = self
-            .objects
-            .get(&ObjectKey {
-                object_type: ObjectType::HmacKey,
-                id,
-            })
-            .ok_or(DeviceError::ObjectNotFound)?;
-        authorization.require_visible(&object.info)?;
-        self.require_algorithm_enabled(object.info.algorithm)?;
-        Ok(object)
+        self.enabled_key(authorization, ObjectType::HmacKey, id)
     }
 }

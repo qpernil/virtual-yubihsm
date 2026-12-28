@@ -6,6 +6,28 @@
 //! The optional `persistent-runtime` feature adds the common durable device
 //! owner used by transport frontends while leaving transport I/O outside.
 
+// Define each protocol byte once, including gaps reserved by the wire format.
+macro_rules! wire_enum {
+    ($(#[$attr:meta])* $vis:vis enum $name:ident {
+        $($(#[$doc:meta])* $variant:ident = $byte:literal,)+
+    }) => {
+        $(#[$attr])*
+        #[repr(u8)]
+        $vis enum $name {
+            $($(#[$doc])* $variant = $byte,)+
+        }
+
+        impl $name {
+            $vis const fn from_byte(value: u8) -> Option<Self> {
+                match value {
+                    $($byte => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
 mod algorithm;
 mod authorization;
 mod capability;

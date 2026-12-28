@@ -7,56 +7,43 @@ impl Device {
         data: &[u8],
         generate: bool,
     ) -> Result<Vec<u8>> {
-        let (header, supplied) = if generate {
-            let request = decode_request::<GenerateHmacKeyRequest>(data)?;
-            (request.header, request.material)
-        } else {
-            let request = decode_request::<PutHmacKeyRequest>(data)?;
-            (request.header, request.material)
-        };
+        let ObjectRequest {
+            header,
+            material: supplied,
+        } = decode_request(data)?;
         if generate && !supplied.is_empty() {
             return Err(DeviceError::WrongLength);
         }
         let algorithm = header.algorithm;
         self.require_algorithm_enabled(algorithm)?;
-        let generated_length = hmac_length(algorithm)?;
-        let secret = if generate {
-            let mut value = vec![0; generated_length];
-            getrandom::fill(&mut value).map_err(|_| DeviceError::StorageFailed)?;
-            value
+        let generated_length = hmac_hash(algorithm)?.output_length();
+        if !generate && !(1..=128).contains(&supplied.len()) {
+            return Err(DeviceError::WrongLength);
+        }
+        let key_length = if generate {
+            generated_length
         } else {
-            let value = supplied.to_vec();
-            if value.is_empty() || value.len() > 128 {
-                return Err(DeviceError::WrongLength);
-            }
-            value
+            supplied.len()
         };
-        let id = self.resolve_id(ObjectType::HmacKey, header.requested_id)?;
+        let secret = secret_key_material(generate, supplied, key_length)?;
+        let info = self.new_object_info(
+            header,
+            ObjectType::HmacKey,
+            secret.len(),
+            generate,
+            CapabilitySet::NONE,
+        )?;
+        let id = info.id;
         let capability = if generate {
             Capability::GenerateHmacKey
         } else {
             Capability::PutMacKey
-        };
-        let info = ObjectInfo {
-            capabilities: header.capabilities,
-            id,
-            length: Algorithm::from_byte(algorithm)
-                .and_then(Algorithm::hmac_object_length)
-                .ok_or(DeviceError::InvalidData)? as u16,
-            domains: header.domains,
-            object_type: ObjectType::HmacKey,
-            algorithm,
-            sequence: 0,
-            origin: if generate { 1 } else { 2 },
-            label: trim_label(header.label),
-            delegated_capabilities: CapabilitySet::NONE,
         };
         authorization.authorize_create(&info, capability)?;
         let record = ObjectRecord {
             info,
             material: ObjectMaterial::Secret(secret),
         };
-        record.validate()?;
         self.write_object(record)?;
         Ok(id.to_be_bytes().to_vec())
     }
@@ -67,61 +54,34 @@ impl Device {
         data: &[u8],
         generate: bool,
     ) -> Result<Vec<u8>> {
-        let (header, supplied) = if generate {
-            let request = decode_request::<GenerateSymmetricKeyRequest>(data)?;
-            (request.header, request.material)
-        } else {
-            let request = decode_request::<PutSymmetricKeyRequest>(data)?;
-            (request.header, request.material)
-        };
+        let ObjectRequest {
+            header,
+            material: supplied,
+        } = decode_request(data)?;
         if generate && !supplied.is_empty() {
             return Err(DeviceError::WrongLength);
         }
-        let algorithm = Algorithm::from_byte(header.algorithm).ok_or(DeviceError::InvalidData)?;
-        self.require_algorithm_enabled(algorithm as u8)?;
-        let key_length = algorithm
-            .aes_key_length()
-            .filter(|_| {
-                matches!(
-                    algorithm,
-                    Algorithm::Aes128 | Algorithm::Aes192 | Algorithm::Aes256
-                )
-            })
-            .ok_or(DeviceError::InvalidData)?;
-        let secret = if generate {
-            let mut secret = vec![0; key_length];
-            getrandom::fill(&mut secret).map_err(|_| DeviceError::StorageFailed)?;
-            secret
-        } else {
-            if supplied.len() != key_length {
-                return Err(DeviceError::WrongLength);
-            }
-            supplied.to_vec()
-        };
-        let id = self.resolve_id(ObjectType::SymmetricKey, header.requested_id)?;
+        self.require_algorithm_enabled(header.algorithm)?;
+        let key_length = ObjectType::SymmetricKey.aes_key_length(header.algorithm)?;
+        let secret = secret_key_material(generate, supplied, key_length)?;
+        let info = self.new_object_info(
+            header,
+            ObjectType::SymmetricKey,
+            key_length,
+            generate,
+            CapabilitySet::NONE,
+        )?;
+        let id = info.id;
         let capability = if generate {
             Capability::GenerateSymmetricKey
         } else {
             Capability::PutSymmetricKey
-        };
-        let info = ObjectInfo {
-            capabilities: header.capabilities,
-            id,
-            length: key_length as u16,
-            domains: header.domains,
-            object_type: ObjectType::SymmetricKey,
-            algorithm: algorithm as u8,
-            sequence: 0,
-            origin: if generate { 1 } else { 2 },
-            label: trim_label(header.label),
-            delegated_capabilities: CapabilitySet::NONE,
         };
         authorization.authorize_create(&info, capability)?;
         let record = ObjectRecord {
             info,
             material: ObjectMaterial::Secret(secret),
         };
-        record.validate()?;
         self.write_object(record)?;
         Ok(id.to_be_bytes().to_vec())
     }
@@ -132,67 +92,40 @@ impl Device {
         data: &[u8],
         generate: bool,
     ) -> Result<Vec<u8>> {
-        let request = if generate {
-            decode_request::<GenerateWrapKeyRequest>(data)?.0
-        } else {
-            decode_request::<PutWrapKeyRequest>(data)?.0
-        };
+        let request = decode_request::<DelegatedObjectRequest>(data)?;
         if generate && !request.material.is_empty() {
             return Err(DeviceError::WrongLength);
         }
         let header = request.header;
         let algorithm = Algorithm::from_byte(header.algorithm).ok_or(DeviceError::InvalidData)?;
         self.require_algorithm_enabled(algorithm as u8)?;
-        let key_length = match algorithm {
-            Algorithm::Aes128CcmWrap | Algorithm::Aes192CcmWrap | Algorithm::Aes256CcmWrap => {
-                algorithm.aes_key_length().unwrap()
-            }
-            Algorithm::Rsa2048 | Algorithm::Rsa3072 | Algorithm::Rsa4096 => {
-                algorithm.asymmetric_key_length().unwrap()
-            }
-            _ => return Err(DeviceError::InvalidData),
+        let key_length = if algorithm.is_rsa_key() {
+            algorithm
+                .asymmetric_key_length()
+                .ok_or(DeviceError::InvalidData)?
+        } else {
+            ObjectType::WrapKey.aes_key_length(header.algorithm)?
         };
-        let id = self.resolve_id(ObjectType::WrapKey, header.requested_id)?;
+        let info = self.new_object_info(
+            header,
+            ObjectType::WrapKey,
+            key_length,
+            generate,
+            request.delegated_capabilities,
+        )?;
+        let id = info.id;
         let capability = if generate {
             Capability::GenerateWrapKey
         } else {
             Capability::PutWrapKey
         };
-        let object_length = if algorithm.is_rsa_key() {
-            algorithm
-                .asymmetric_object_length()
-                .and_then(|length| length.checked_add(8))
-                .ok_or(DeviceError::InvalidData)?
-        } else {
-            key_length + 8
-        };
-        let info = ObjectInfo {
-            capabilities: header.capabilities,
-            id,
-            length: object_length as u16,
-            domains: header.domains,
-            object_type: ObjectType::WrapKey,
-            algorithm: algorithm as u8,
-            sequence: 0,
-            origin: if generate { 1 } else { 2 },
-            label: trim_label(header.label),
-            delegated_capabilities: request.delegated_capabilities,
-        };
         authorization.authorize_create(&info, capability)?;
         let material = if algorithm.is_rsa_key() {
             asymmetric_key_material(algorithm, generate, request.material)?
-        } else if generate {
-            let mut secret = vec![0; key_length];
-            getrandom::fill(&mut secret).map_err(|_| DeviceError::StorageFailed)?;
-            ObjectMaterial::Secret(secret)
         } else {
-            if request.material.len() != key_length {
-                return Err(DeviceError::WrongLength);
-            }
-            ObjectMaterial::Secret(request.material.to_vec())
+            ObjectMaterial::Secret(secret_key_material(generate, request.material, key_length)?)
         };
         let record = ObjectRecord { info, material };
-        record.validate()?;
         if generate {
             self.write_object(record)?;
         } else {
@@ -206,7 +139,7 @@ impl Device {
         authorization: SessionAuthorization,
         data: &[u8],
     ) -> Result<Vec<u8>> {
-        let request = decode_request::<PutPublicWrapKeyRequest>(data)?.0;
+        let request = decode_request::<DelegatedObjectRequest>(data)?;
         let header = request.header;
         let algorithm = Algorithm::from_byte(header.algorithm).ok_or(DeviceError::InvalidData)?;
         self.require_algorithm_enabled(algorithm as u8)?;
@@ -217,25 +150,19 @@ impl Device {
         if request.material.len() != key_length {
             return Err(DeviceError::WrongLength);
         }
-        let id = self.resolve_id(ObjectType::PublicWrapKey, header.requested_id)?;
-        let info = ObjectInfo {
-            capabilities: header.capabilities,
-            id,
-            length: (key_length + 8) as u16,
-            domains: header.domains,
-            object_type: ObjectType::PublicWrapKey,
-            algorithm: algorithm as u8,
-            sequence: 0,
-            origin: 2,
-            label: trim_label(header.label),
-            delegated_capabilities: request.delegated_capabilities,
-        };
+        let info = self.new_object_info(
+            header,
+            ObjectType::PublicWrapKey,
+            key_length,
+            false,
+            request.delegated_capabilities,
+        )?;
+        let id = info.id;
         authorization.authorize_create(&info, Capability::PutPublicWrapKey)?;
         let record = ObjectRecord {
             info,
             material: ObjectMaterial::Public(request.material.to_vec()),
         };
-        record.validate()?;
         self.write_object(record)?;
         Ok(id.to_be_bytes().to_vec())
     }
@@ -312,7 +239,7 @@ impl Device {
             return Err(DeviceError::WrongLength);
         }
         let wrap_id = request.wrap_id;
-        let mut record = {
+        let record = {
             let wrap_key = self.ccm_wrap_key(authorization, wrap_id)?;
             let plaintext =
                 decrypt_aes_ccm(object_secret(wrap_key)?, request.nonce, request.ciphertext)
@@ -321,16 +248,7 @@ impl Device {
             authorization.authorize_wrapped_creation(&record.info, wrap_key)?;
             record
         };
-        record.info.id = self.resolve_id(record.info.object_type, record.info.id)?;
-        record.info.origin |= 0x10;
-        record.validate()?;
-        let response = [
-            &[record.info.object_type as u8],
-            record.info.id.to_be_bytes().as_slice(),
-        ]
-        .concat();
-        self.write_imported_object(record)?;
-        Ok(response)
+        self.import_decoded_object(record)
     }
 
     pub(super) fn export_rsa_wrapped(
@@ -339,14 +257,10 @@ impl Device {
         data: &[u8],
         key_material_only: bool,
     ) -> Result<Vec<u8>> {
-        let request = if key_material_only {
-            decode_request::<GetRsaWrappedKeyRequest>(data)?.0
-        } else {
-            decode_request::<ExportRsaWrappedRequest>(data)?.0
-        };
+        let request = decode_request::<ExportRsaWrappedRequest>(data)?;
         let wrap_id = request.wrap_id;
         let target_key = request.target;
-        let wrap_key = self.rsa_public_wrap_key(authorization, wrap_id)?;
+        let wrap_key = self.enabled_key(authorization, ObjectType::PublicWrapKey, wrap_id)?;
         let target = self
             .objects
             .get(&target_key)
@@ -393,7 +307,7 @@ impl Device {
         {
             return Err(DeviceError::InvalidData);
         }
-        let aes_length = rsa_wrap_aes_length(request.aes_algorithm)?;
+        let aes_length = ObjectType::SymmetricKey.aes_key_length(request.aes_algorithm)?;
         let mgf_hash = rsa_mgf_hash(request.mgf_hash)?;
         let plaintext = if key_material_only {
             match target_key.object_type {
@@ -429,7 +343,7 @@ impl Device {
         let label_length = rsa_oaep_hash(request.oaep_hash)?.output_length();
         let wrap_id = request.wrap_id;
         let mgf_hash = rsa_mgf_hash(request.mgf_hash)?;
-        let mut record = {
+        let record = {
             let wrap_key = self.rsa_private_wrap_key(authorization, wrap_id)?;
             let modulus_length = rsa_modulus_length(wrap_key)?;
             if request.wrapped_and_label.len() < modulus_length + 16 + label_length {
@@ -447,16 +361,7 @@ impl Device {
             authorization.authorize_wrapped_creation(&record.info, wrap_key)?;
             record
         };
-        record.info.id = self.resolve_id(record.info.object_type, record.info.id)?;
-        record.info.origin |= 0x10;
-        record.validate()?;
-        let response = [
-            &[record.info.object_type as u8],
-            record.info.id.to_be_bytes().as_slice(),
-        ]
-        .concat();
-        self.write_imported_object(record)?;
-        Ok(response)
+        self.import_decoded_object(record)
     }
 
     pub(super) fn put_rsa_wrapped_key(
@@ -472,12 +377,13 @@ impl Device {
         ) {
             return Err(DeviceError::InvalidData);
         }
-        let algorithm = Algorithm::from_byte(request.algorithm).ok_or(DeviceError::InvalidData)?;
+        let algorithm =
+            Algorithm::from_byte(request.header.algorithm).ok_or(DeviceError::InvalidData)?;
         self.require_algorithm_enabled(algorithm as u8)?;
         let wrap_id = request.wrap_id;
         let direct_pkcs1 = request.oaep_hash == 0 && request.mgf_hash == 0;
-        let (material, logical_length) = {
-            let wrap_key = self.rsa_private_wrap_key(authorization, wrap_id)?;
+        let wrap_key = self.rsa_private_wrap_key(authorization, wrap_id)?;
+        let material = {
             let modulus_length = rsa_modulus_length(wrap_key)?;
             let plaintext = if direct_pkcs1 {
                 if !FirmwareProfile::compiled().direct_rsa_wrap() {
@@ -512,57 +418,29 @@ impl Device {
             };
             import_rsa_wrapped_key_material(object_type, algorithm, &plaintext)?
         };
-        let id = self.resolve_id(object_type, request.requested_id)?;
-        let info = ObjectInfo {
-            capabilities: request.capabilities,
-            id,
-            length: match object_type {
-                ObjectType::AsymmetricKey => algorithm
-                    .asymmetric_object_length()
-                    .ok_or(DeviceError::InvalidData)?,
-                ObjectType::SymmetricKey => logical_length,
-                _ => return Err(DeviceError::InvalidData),
-            }
-            .try_into()
-            .map_err(|_| DeviceError::WrongLength)?,
-            domains: request.domains,
+        let info = self.new_object_info(
+            request.header,
             object_type,
-            algorithm: algorithm as u8,
-            sequence: 0,
-            origin: 0x12,
-            label: trim_label(request.label),
-            delegated_capabilities: CapabilitySet::NONE,
-        };
-        {
-            let wrap_key = self.rsa_private_wrap_key(authorization, wrap_id)?;
-            authorization.authorize_wrapped_creation(&info, wrap_key)?;
-        }
+            material.len(),
+            false,
+            CapabilitySet::NONE,
+        )?;
+        authorization.authorize_wrapped_creation(&info, wrap_key)?;
         let record = ObjectRecord { info, material };
-        record.validate()?;
-        let response = [
-            &[object_type as u8],
-            record.info.id.to_be_bytes().as_slice(),
-        ]
-        .concat();
-        self.write_imported_object(record)?;
-        Ok(response)
+        self.write_wrapped_object(record)
     }
 
-    fn rsa_public_wrap_key(
-        &self,
-        authorization: SessionAuthorization,
-        id: u16,
-    ) -> Result<&ObjectRecord> {
-        let object = self
-            .objects
-            .get(&ObjectKey {
-                object_type: ObjectType::PublicWrapKey,
-                id,
-            })
-            .ok_or(DeviceError::ObjectNotFound)?;
-        authorization.require_visible(&object.info)?;
-        self.require_algorithm_enabled(object.info.algorithm)?;
-        Ok(object)
+    fn import_decoded_object(&mut self, mut record: ObjectRecord) -> Result<Vec<u8>> {
+        record.info.id = self.resolve_id(record.info.object_type, record.info.id)?;
+        self.write_wrapped_object(record)
+    }
+
+    fn write_wrapped_object(&mut self, mut record: ObjectRecord) -> Result<Vec<u8>> {
+        record.info.origin |= 0x10;
+        let [hi, lo] = record.info.id.to_be_bytes();
+        let response = vec![record.info.object_type as u8, hi, lo];
+        self.write_imported_object(record)?;
+        Ok(response)
     }
 
     fn rsa_private_wrap_key(
@@ -570,15 +448,7 @@ impl Device {
         authorization: SessionAuthorization,
         id: u16,
     ) -> Result<&ObjectRecord> {
-        let object = self
-            .objects
-            .get(&ObjectKey {
-                object_type: ObjectType::WrapKey,
-                id,
-            })
-            .ok_or(DeviceError::ObjectNotFound)?;
-        authorization.require_visible(&object.info)?;
-        self.require_algorithm_enabled(object.info.algorithm)?;
+        let object = self.enabled_key(authorization, ObjectType::WrapKey, id)?;
         if !Algorithm::from_byte(object.info.algorithm).is_some_and(Algorithm::is_rsa_key) {
             return Err(DeviceError::InvalidData);
         }
@@ -586,21 +456,8 @@ impl Device {
     }
 
     fn ccm_wrap_key(&self, authorization: SessionAuthorization, id: u16) -> Result<&ObjectRecord> {
-        let object = self
-            .objects
-            .get(&ObjectKey {
-                object_type: ObjectType::WrapKey,
-                id,
-            })
-            .ok_or(DeviceError::ObjectNotFound)?;
-        authorization.require_visible(&object.info)?;
-        self.require_algorithm_enabled(object.info.algorithm)?;
-        if !matches!(
-            Algorithm::from_byte(object.info.algorithm),
-            Some(Algorithm::Aes128CcmWrap | Algorithm::Aes192CcmWrap | Algorithm::Aes256CcmWrap)
-        ) {
-            return Err(DeviceError::InvalidData);
-        }
+        let object = self.enabled_key(authorization, ObjectType::WrapKey, id)?;
+        ObjectType::WrapKey.aes_key_length(object.info.algorithm)?;
         Ok(object)
     }
 }

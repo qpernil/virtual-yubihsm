@@ -1,4 +1,5 @@
 use super::*;
+use software_key_core::software_signing::SignatureScheme;
 
 #[test]
 fn sign_ecdsa_rejects_oversized_digests_for_each_curve() {

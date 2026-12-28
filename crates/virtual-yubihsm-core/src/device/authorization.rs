@@ -16,7 +16,7 @@ impl Device {
         };
         match command {
             CommandCode::PutOpaque => {
-                let request = decode_request::<PutOpaqueRequest>(data)?;
+                let request = decode_request::<ObjectRequest>(data)?;
                 let id = request.header.requested_id;
                 if id != 0
                     && self.objects.contains_key(&ObjectKey {
@@ -163,19 +163,19 @@ impl Device {
                 authorize(ObjectType::WrapKey, request.id, Capability::UnwrapData)
             }
             CommandCode::EncryptEcb => {
-                let request = decode_request::<EncryptEcbRequest>(data)?;
+                let request = decode_request::<AesEcbRequest>(data)?;
                 authorize(ObjectType::SymmetricKey, request.id, Capability::EncryptEcb)
             }
             CommandCode::DecryptEcb => {
-                let request = decode_request::<DecryptEcbRequest>(data)?;
+                let request = decode_request::<AesEcbRequest>(data)?;
                 authorize(ObjectType::SymmetricKey, request.id, Capability::DecryptEcb)
             }
             CommandCode::EncryptCbc => {
-                let request = decode_request::<EncryptCbcRequest>(data)?.0;
+                let request = decode_request::<AesCbcRequest>(data)?;
                 authorize(ObjectType::SymmetricKey, request.id, Capability::EncryptCbc)
             }
             CommandCode::DecryptCbc => {
-                let request = decode_request::<DecryptCbcRequest>(data)?.0;
+                let request = decode_request::<AesCbcRequest>(data)?;
                 authorize(ObjectType::SymmetricKey, request.id, Capability::DecryptCbc)
             }
             CommandCode::CreateOtpAead => {
@@ -220,17 +220,8 @@ impl Device {
                     request.target,
                 )
             }
-            CommandCode::GetRsaWrappedKey => {
-                let request = decode_request::<GetRsaWrappedKeyRequest>(data)?.0;
-                self.authorize_wrapped_export(
-                    authorization,
-                    ObjectType::PublicWrapKey,
-                    request.wrap_id,
-                    request.target,
-                )
-            }
-            CommandCode::ExportRsaWrapped => {
-                let request = decode_request::<ExportRsaWrappedRequest>(data)?.0;
+            CommandCode::GetRsaWrappedKey | CommandCode::ExportRsaWrapped => {
+                let request = decode_request::<ExportRsaWrappedRequest>(data)?;
                 self.authorize_wrapped_export(
                     authorization,
                     ObjectType::PublicWrapKey,
@@ -298,7 +289,7 @@ impl Device {
                 Ok(())
             }
             CommandCode::GetObjectInfo => {
-                let request = decode_request::<GetObjectInfoRequest>(data)?.0;
+                let request = decode_request::<ObjectKeyRequest>(data)?;
                 self.require_object_visible(authorization, request.key)
             }
             CommandCode::GetPublicKey => {
@@ -312,7 +303,7 @@ impl Device {
                 )
             }
             CommandCode::DeleteObject => {
-                let request = decode_request::<DeleteObjectRequest>(data)?.0;
+                let request = decode_request::<ObjectKeyRequest>(data)?;
                 let object = self
                     .objects
                     .get(&request.key)

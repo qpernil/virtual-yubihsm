@@ -28,58 +28,46 @@ impl Device {
         authorization: SessionAuthorization,
         data: &[u8],
     ) -> Result<Vec<u8>> {
-        let request = decode_request::<PutOpaqueRequest>(data)?;
+        let request = decode_request::<ObjectRequest>(data)?;
         let header = request.header;
         self.require_algorithm_enabled(header.algorithm)?;
-        let requested_id = header.requested_id;
-        let capabilities = header.capabilities;
-        let domains = header.domains;
-        let algorithm = header.algorithm;
-        let label = trim_label(header.label);
         let material = request.material.to_vec();
-        if algorithm != OPAQUE_DATA_ALGORITHM && material.is_empty() {
+        if header.algorithm != OPAQUE_DATA_ALGORITHM && material.is_empty() {
             return Err(DeviceError::InvalidData);
         }
-        if requested_id != 0 {
-            let key = ObjectKey {
-                object_type: ObjectType::Opaque,
-                id: requested_id,
-            };
-            if let Some(existing) = self.objects.get(&key) {
-                if existing.info.capabilities != capabilities
-                    || existing.info.domains != domains
-                    || existing.info.algorithm != algorithm
-                    || existing.info.label != label
-                {
-                    return Err(DeviceError::InvalidData);
-                }
-                let mut updated = existing.clone();
-                updated.info.length =
-                    u16::try_from(material.len()).map_err(|_| DeviceError::WrongLength)?;
-                updated.material = ObjectMaterial::Opaque(material);
-                self.write_object(updated)?;
-                return Ok(requested_id.to_be_bytes().to_vec());
-            }
-        }
-        let id = self.resolve_id(ObjectType::Opaque, requested_id)?;
-        let info = ObjectInfo {
-            capabilities,
-            id,
-            length: u16::try_from(material.len()).map_err(|_| DeviceError::WrongLength)?,
-            domains,
+        let key = ObjectKey {
             object_type: ObjectType::Opaque,
-            algorithm,
-            sequence: 0,
-            origin: 2,
-            label,
-            delegated_capabilities: CapabilitySet::NONE,
+            id: header.requested_id,
         };
+        if let Some(existing) = self.objects.get(&key) {
+            if existing.info.capabilities != header.capabilities
+                || existing.info.domains != header.domains
+                || existing.info.algorithm != header.algorithm
+                || existing.info.label != trim_label(header.label)
+            {
+                return Err(DeviceError::InvalidData);
+            }
+            let mut info = existing.info.clone();
+            info.length = u16::try_from(material.len()).map_err(|_| DeviceError::WrongLength)?;
+            self.write_object(ObjectRecord {
+                info,
+                material: ObjectMaterial::Opaque(material),
+            })?;
+            return Ok(key.id.to_be_bytes().to_vec());
+        }
+        let info = self.new_object_info(
+            header,
+            ObjectType::Opaque,
+            material.len(),
+            false,
+            CapabilitySet::NONE,
+        )?;
+        let id = info.id;
         authorization.authorize_create(&info, Capability::PutOpaque)?;
         let record = ObjectRecord {
             info,
             material: ObjectMaterial::Opaque(material),
         };
-        record.validate()?;
         self.write_object(record)?;
         Ok(id.to_be_bytes().to_vec())
     }
@@ -89,7 +77,7 @@ impl Device {
         authorization: SessionAuthorization,
         data: &[u8],
     ) -> Result<Vec<u8>> {
-        let request = decode_request::<PutAuthenticationKeyRequest>(data)?.0;
+        let request = decode_request::<DelegatedObjectRequest>(data)?;
         let header = request.header;
         let algorithm = header.algorithm;
         self.require_algorithm_enabled(algorithm)?;
@@ -97,26 +85,20 @@ impl Device {
         if request.material.len() != key_length {
             return Err(DeviceError::WrongLength);
         }
-        let id = self.resolve_id(ObjectType::AuthenticationKey, header.requested_id)?;
-        let info = ObjectInfo {
-            capabilities: header.capabilities,
-            id,
-            length: (key_length + 8) as u16,
-            domains: header.domains,
-            object_type: ObjectType::AuthenticationKey,
-            algorithm,
-            sequence: 0,
-            origin: 2,
-            label: trim_label(header.label),
-            delegated_capabilities: request.delegated_capabilities,
-        };
+        let info = self.new_object_info(
+            header,
+            ObjectType::AuthenticationKey,
+            key_length,
+            false,
+            request.delegated_capabilities,
+        )?;
+        let id = info.id;
         authorization.authorize_create(&info, Capability::PutAuthenticationKey)?;
         let material = parse_authentication_key_material(algorithm, request.material)?;
         let record = ObjectRecord {
             info,
             material: ObjectMaterial::Authentication(material),
         };
-        record.validate()?;
         self.write_object(record)?;
         Ok(id.to_be_bytes().to_vec())
     }
@@ -127,13 +109,10 @@ impl Device {
         data: &[u8],
         generate: bool,
     ) -> Result<Vec<u8>> {
-        let (header, supplied) = if generate {
-            let request = decode_request::<GenerateAsymmetricKeyRequest>(data)?;
-            (request.header, request.material)
-        } else {
-            let request = decode_request::<PutAsymmetricKeyRequest>(data)?;
-            (request.header, request.material)
-        };
+        let ObjectRequest {
+            header,
+            material: supplied,
+        } = decode_request(data)?;
         if generate && !supplied.is_empty() {
             return Err(DeviceError::WrongLength);
         }
@@ -142,33 +121,22 @@ impl Device {
         let expected_length = algorithm
             .asymmetric_key_length()
             .ok_or(DeviceError::InvalidData)?;
-        let id = self.resolve_id(ObjectType::AsymmetricKey, header.requested_id)?;
+        let info = self.new_object_info(
+            header,
+            ObjectType::AsymmetricKey,
+            expected_length,
+            generate,
+            CapabilitySet::NONE,
+        )?;
+        let id = info.id;
         let capability = if generate {
             Capability::GenerateAsymmetricKey
         } else {
             Capability::PutAsymmetricKey
         };
-        let info = ObjectInfo {
-            capabilities: header.capabilities,
-            id,
-            length: algorithm
-                .asymmetric_object_length()
-                .ok_or(DeviceError::InvalidData)? as u16,
-            domains: header.domains,
-            object_type: ObjectType::AsymmetricKey,
-            algorithm: algorithm as u8,
-            sequence: 0,
-            origin: if generate { 1 } else { 2 },
-            label: trim_label(header.label),
-            delegated_capabilities: CapabilitySet::NONE,
-        };
         authorization.authorize_create(&info, capability)?;
         let material = asymmetric_key_material(algorithm, generate, supplied)?;
-        if material.len() != expected_length {
-            return Err(DeviceError::InvalidData);
-        }
         let record = ObjectRecord { info, material };
-        record.validate()?;
         if generate {
             self.write_object(record)?;
         } else {
@@ -228,18 +196,11 @@ impl Device {
                 SoftwarePublicKey::Ec { uncompressed, .. } => {
                     output.extend_from_slice(&uncompressed[1..]);
                 }
-                SoftwarePublicKey::Edwards {
-                    curve: EdwardsCurve::Ed25519,
-                    public_key,
-                } => output.extend_from_slice(&public_key),
-                SoftwarePublicKey::Edwards {
-                    curve: EdwardsCurve::Ed448,
-                    public_key,
-                } => output.extend_from_slice(&public_key),
-                SoftwarePublicKey::Rsa { modulus, .. } => output.extend_from_slice(&modulus),
-                SoftwarePublicKey::MlDsa { public_key, .. } => {
+                SoftwarePublicKey::Edwards { public_key, .. }
+                | SoftwarePublicKey::MlDsa { public_key, .. } => {
                     output.extend_from_slice(&public_key)
                 }
+                SoftwarePublicKey::Rsa { modulus, .. } => output.extend_from_slice(&modulus),
             }
         }
         Ok(output)
@@ -413,16 +374,16 @@ impl Device {
             return Err(DeviceError::WrongLength);
         }
         let object = self.asymmetric_object(authorization, request.id)?;
-        let (algorithm, _) = asymmetric_key_algorithm(object.info.algorithm)?;
-        if matches!(algorithm, SignatureScheme::Ed25519 | SignatureScheme::Ed448) {
+        let algorithm =
+            Algorithm::from_byte(object.info.algorithm).ok_or(DeviceError::InvalidData)?;
+        let KeyKind::Ec(curve) = algorithm.signing_key_kind()? else {
             return Err(DeviceError::InvalidData);
-        }
-        let curve = algorithm.ec_curve().ok_or(DeviceError::InvalidData)?;
+        };
         if request.digest.len() > curve.field_bytes() {
             return Err(DeviceError::WrongLength);
         }
         signing_key(object)?
-            .sign_prehash(algorithm, request.digest)
+            .sign_prehash(curve.signature_scheme(), request.digest)
             .and_then(|signature| signature.to_ecdsa_der(curve))
             .map_err(|_| DeviceError::InvalidData)
     }
@@ -562,13 +523,13 @@ impl Device {
     ) -> Result<Vec<u8>> {
         let request = decode_request::<SignEddsaRequest>(data)?;
         let object = self.asymmetric_object(authorization, request.id)?;
-        let scheme = match Algorithm::from_byte(object.info.algorithm) {
-            Some(Algorithm::Ed25519) => SignatureScheme::Ed25519,
-            Some(Algorithm::Ed448) => SignatureScheme::Ed448,
-            _ => return Err(DeviceError::InvalidData),
+        let algorithm =
+            Algorithm::from_byte(object.info.algorithm).ok_or(DeviceError::InvalidData)?;
+        let KeyKind::Edwards(curve) = algorithm.signing_key_kind()? else {
+            return Err(DeviceError::InvalidData);
         };
         signing_key(object)?
-            .sign_message(scheme, request.message)
+            .sign_message(curve.signature_scheme(), request.message)
             .map(|signature| signature.into_bytes())
             .map_err(|_| DeviceError::InvalidData)
     }

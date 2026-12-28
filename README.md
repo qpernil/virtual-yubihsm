@@ -52,8 +52,9 @@ lifecycle and persistence, sessions, counters, audit policy, and device error
 mapping. This keeps the cryptography shared without making either the HSM
 protocol or its authorization model a dependency of other consumers.
 
-Each wire command has a typed request structure implementing the core's small
-borrowing `Decode` trait. The shared reader performs bounds checks, big-endian
+Commands with the same wire layout share a typed request structure and a
+borrowing `Decode` implementation. Command-specific authorization and validation
+remain separate. The shared reader performs bounds checks, big-endian
 integer reads, fixed-array reads, length-delimited slices, and final trailing
 data rejection. Request implementations therefore mirror the published field
 order while command handlers operate on named fields. Serde remains reserved

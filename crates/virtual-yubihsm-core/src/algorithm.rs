@@ -1,149 +1,100 @@
-/// Algorithm identifiers from the YubiHSM 2 protocol.
-///
-/// The published registry ends at `AesKwp`. The following values are
-/// project-supported virtual extensions.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u8)]
-pub enum Algorithm {
-    RsaPkcs1Sha1 = 1,
-    RsaPkcs1Sha256 = 2,
-    RsaPkcs1Sha384 = 3,
-    RsaPkcs1Sha512 = 4,
-    RsaPssSha1 = 5,
-    RsaPssSha256 = 6,
-    RsaPssSha384 = 7,
-    RsaPssSha512 = 8,
-    Rsa2048 = 9,
-    Rsa3072 = 10,
-    Rsa4096 = 11,
-    EcP256 = 12,
-    EcP384 = 13,
-    EcP521 = 14,
-    EcK256 = 15,
-    EcBrainpoolP256 = 16,
-    EcBrainpoolP384 = 17,
-    EcBrainpoolP512 = 18,
-    HmacSha1 = 19,
-    HmacSha256 = 20,
-    HmacSha384 = 21,
-    HmacSha512 = 22,
-    EcdsaSha1 = 23,
-    Ecdh = 24,
-    RsaOaepSha1 = 25,
-    RsaOaepSha256 = 26,
-    RsaOaepSha384 = 27,
-    RsaOaepSha512 = 28,
-    Aes128CcmWrap = 29,
-    OpaqueData = 30,
-    OpaqueX509Certificate = 31,
-    Mgf1Sha1 = 32,
-    Mgf1Sha256 = 33,
-    Mgf1Sha384 = 34,
-    Mgf1Sha512 = 35,
-    TemplateSsh = 36,
-    Aes128YubicoOtp = 37,
-    Aes128YubicoAuthentication = 38,
-    Aes192YubicoOtp = 39,
-    Aes256YubicoOtp = 40,
-    Aes192CcmWrap = 41,
-    Aes256CcmWrap = 42,
-    EcdsaSha256 = 43,
-    EcdsaSha384 = 44,
-    EcdsaSha512 = 45,
-    Ed25519 = 46,
-    EcP224 = 47,
-    RsaPkcs1Decrypt = 48,
-    EcP256YubicoAuthentication = 49,
-    Aes128 = 50,
-    Aes192 = 51,
-    Aes256 = 52,
-    AesEcb = 53,
-    AesCbc = 54,
-    AesKwp = 55,
-    X25519 = 56,
-    X448 = 57,
-    Ed448 = 58,
-    MlDsa44 = 59,
-    MlDsa65 = 60,
-    MlDsa87 = 61,
-    MlKem512 = 62,
-    MlKem768 = 63,
-    MlKem1024 = 64,
-    HybridMlKem768P256 = 65,
-    HybridMlKem768X25519 = 66,
-    HybridMlKem1024P384 = 67,
-    CompositeMlDsa44P256 = 68,
-    CompositeMlDsa65P384 = 69,
-    CompositeMlDsa87P384 = 70,
-    CompositeMlDsa44Ed25519 = 71,
+use crate::{DeviceError, Result};
+use software_key_core::{
+    software_key_agreement::MontgomeryCurve,
+    software_signing::{EcCurve, EdwardsCurve, KeyKind},
+};
+
+wire_enum! {
+    /// Algorithm identifiers from the YubiHSM 2 protocol.
+    ///
+    /// The published registry ends at `AesKwp`. The following values are
+    /// project-supported virtual extensions.
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum Algorithm {
+        RsaPkcs1Sha1 = 1,
+        RsaPkcs1Sha256 = 2,
+        RsaPkcs1Sha384 = 3,
+        RsaPkcs1Sha512 = 4,
+        RsaPssSha1 = 5,
+        RsaPssSha256 = 6,
+        RsaPssSha384 = 7,
+        RsaPssSha512 = 8,
+        Rsa2048 = 9,
+        Rsa3072 = 10,
+        Rsa4096 = 11,
+        EcP256 = 12,
+        EcP384 = 13,
+        EcP521 = 14,
+        EcK256 = 15,
+        EcBrainpoolP256 = 16,
+        EcBrainpoolP384 = 17,
+        EcBrainpoolP512 = 18,
+        HmacSha1 = 19,
+        HmacSha256 = 20,
+        HmacSha384 = 21,
+        HmacSha512 = 22,
+        EcdsaSha1 = 23,
+        Ecdh = 24,
+        RsaOaepSha1 = 25,
+        RsaOaepSha256 = 26,
+        RsaOaepSha384 = 27,
+        RsaOaepSha512 = 28,
+        Aes128CcmWrap = 29,
+        OpaqueData = 30,
+        OpaqueX509Certificate = 31,
+        Mgf1Sha1 = 32,
+        Mgf1Sha256 = 33,
+        Mgf1Sha384 = 34,
+        Mgf1Sha512 = 35,
+        TemplateSsh = 36,
+        Aes128YubicoOtp = 37,
+        Aes128YubicoAuthentication = 38,
+        Aes192YubicoOtp = 39,
+        Aes256YubicoOtp = 40,
+        Aes192CcmWrap = 41,
+        Aes256CcmWrap = 42,
+        EcdsaSha256 = 43,
+        EcdsaSha384 = 44,
+        EcdsaSha512 = 45,
+        Ed25519 = 46,
+        EcP224 = 47,
+        RsaPkcs1Decrypt = 48,
+        EcP256YubicoAuthentication = 49,
+        Aes128 = 50,
+        Aes192 = 51,
+        Aes256 = 52,
+        AesEcb = 53,
+        AesCbc = 54,
+        AesKwp = 55,
+        X25519 = 56,
+        X448 = 57,
+        Ed448 = 58,
+        MlDsa44 = 59,
+        MlDsa65 = 60,
+        MlDsa87 = 61,
+        MlKem512 = 62,
+        MlKem768 = 63,
+        MlKem1024 = 64,
+        HybridMlKem768P256 = 65,
+        HybridMlKem768X25519 = 66,
+        HybridMlKem1024P384 = 67,
+        CompositeMlDsa44P256 = 68,
+        CompositeMlDsa65P384 = 69,
+        CompositeMlDsa87P384 = 70,
+        CompositeMlDsa44Ed25519 = 71,
+    }
 }
 
 impl Algorithm {
-    pub const OFFICIAL: [Self; 55] = [
-        Self::RsaPkcs1Sha1,
-        Self::RsaPkcs1Sha256,
-        Self::RsaPkcs1Sha384,
-        Self::RsaPkcs1Sha512,
-        Self::RsaPssSha1,
-        Self::RsaPssSha256,
-        Self::RsaPssSha384,
-        Self::RsaPssSha512,
-        Self::Rsa2048,
-        Self::Rsa3072,
-        Self::Rsa4096,
-        Self::EcP256,
-        Self::EcP384,
-        Self::EcP521,
-        Self::EcK256,
-        Self::EcBrainpoolP256,
-        Self::EcBrainpoolP384,
-        Self::EcBrainpoolP512,
-        Self::HmacSha1,
-        Self::HmacSha256,
-        Self::HmacSha384,
-        Self::HmacSha512,
-        Self::EcdsaSha1,
-        Self::Ecdh,
-        Self::RsaOaepSha1,
-        Self::RsaOaepSha256,
-        Self::RsaOaepSha384,
-        Self::RsaOaepSha512,
-        Self::Aes128CcmWrap,
-        Self::OpaqueData,
-        Self::OpaqueX509Certificate,
-        Self::Mgf1Sha1,
-        Self::Mgf1Sha256,
-        Self::Mgf1Sha384,
-        Self::Mgf1Sha512,
-        Self::TemplateSsh,
-        Self::Aes128YubicoOtp,
-        Self::Aes128YubicoAuthentication,
-        Self::Aes192YubicoOtp,
-        Self::Aes256YubicoOtp,
-        Self::Aes192CcmWrap,
-        Self::Aes256CcmWrap,
-        Self::EcdsaSha256,
-        Self::EcdsaSha384,
-        Self::EcdsaSha512,
-        Self::Ed25519,
-        Self::EcP224,
-        Self::RsaPkcs1Decrypt,
-        Self::EcP256YubicoAuthentication,
-        Self::Aes128,
-        Self::Aes192,
-        Self::Aes256,
-        Self::AesEcb,
-        Self::AesCbc,
-        Self::AesKwp,
-    ];
-
-    pub const fn from_byte(value: u8) -> Option<Self> {
-        if value == 0 || value > Self::CompositeMlDsa44Ed25519 as u8 {
-            return None;
+    pub const OFFICIAL: [Self; Self::AesKwp as usize] = {
+        let mut entries = [Self::RsaPkcs1Sha1; Self::AesKwp as usize];
+        let mut i = 0;
+        while i < entries.len() {
+            entries[i] = Self::from_byte((i + 1) as u8).unwrap();
+            i += 1;
         }
-        // SAFETY: every value in the inclusive range 1..=70 is represented.
-        Some(unsafe { core::mem::transmute::<u8, Self>(value) })
-    }
+        entries
+    };
 
     /// Whether the compiled firmware profile exposes this algorithm.
     pub const fn supported_by_firmware(self) -> bool {
@@ -151,19 +102,13 @@ impl Algorithm {
             Self::X25519 | Self::X448 | Self::Ed448 => {
                 crate::FirmwareProfile::compiled().extended_curves()
             }
-            Self::MlDsa44
-            | Self::MlDsa65
-            | Self::MlDsa87
-            | Self::MlKem512
-            | Self::MlKem768
-            | Self::MlKem1024
-            | Self::HybridMlKem768P256
-            | Self::HybridMlKem768X25519
-            | Self::CompositeMlDsa44P256
-            | Self::CompositeMlDsa65P384
-            | Self::CompositeMlDsa87P384
-            | Self::CompositeMlDsa44Ed25519
-            | Self::HybridMlKem1024P384 => crate::FirmwareProfile::compiled().post_quantum(),
+            _ if self.ml_dsa().is_some()
+                || self.ml_kem().is_some()
+                || self.composite_ml_dsa().is_some()
+                || self.hybrid_kem().is_some() =>
+            {
+                crate::FirmwareProfile::compiled().post_quantum()
+            }
             _ => true,
         }
     }
@@ -211,49 +156,61 @@ impl Algorithm {
         }
     }
 
+    pub(crate) const fn signing_key_kind(self) -> Result<KeyKind> {
+        if let Some(parameters) = self.ml_dsa() {
+            return Ok(KeyKind::MlDsa(parameters));
+        }
+        Ok(match self {
+            Self::EcP224 => KeyKind::Ec(EcCurve::P224),
+            Self::EcP256 => KeyKind::Ec(EcCurve::P256),
+            Self::EcP384 => KeyKind::Ec(EcCurve::P384),
+            Self::EcP521 => KeyKind::Ec(EcCurve::P521),
+            Self::EcK256 => KeyKind::Ec(EcCurve::Secp256k1),
+            Self::EcBrainpoolP256 => KeyKind::Ec(EcCurve::BrainpoolP256),
+            Self::EcBrainpoolP384 => KeyKind::Ec(EcCurve::BrainpoolP384),
+            Self::EcBrainpoolP512 => KeyKind::Ec(EcCurve::BrainpoolP512),
+            Self::Ed25519 => KeyKind::Edwards(EdwardsCurve::Ed25519),
+            Self::Ed448 => KeyKind::Edwards(EdwardsCurve::Ed448),
+            Self::Rsa2048 => KeyKind::Rsa { modulus_bits: 2048 },
+            Self::Rsa3072 => KeyKind::Rsa { modulus_bits: 3072 },
+            Self::Rsa4096 => KeyKind::Rsa { modulus_bits: 4096 },
+            _ => return Err(DeviceError::InvalidData),
+        })
+    }
+
+    pub(crate) const fn montgomery_curve(self) -> Option<MontgomeryCurve> {
+        match self {
+            Self::X25519 => Some(MontgomeryCurve::X25519),
+            Self::X448 => Some(MontgomeryCurve::X448),
+            _ => None,
+        }
+    }
+
     pub const fn is_rsa_key(self) -> bool {
-        matches!(self, Self::Rsa2048 | Self::Rsa3072 | Self::Rsa4096)
+        matches!(self.signing_key_kind(), Ok(KeyKind::Rsa { .. }))
     }
 
     pub const fn is_weierstrass_key(self) -> bool {
-        matches!(
-            self,
-            Self::EcP224
-                | Self::EcP256
-                | Self::EcP384
-                | Self::EcP521
-                | Self::EcK256
-                | Self::EcBrainpoolP256
-                | Self::EcBrainpoolP384
-                | Self::EcBrainpoolP512
-        )
+        matches!(self.signing_key_kind(), Ok(KeyKind::Ec(_)))
     }
 
-    /// Serialized private-key material length used by protocol imports and the
-    /// software crypto backend.
+    /// Logical private material length, independent of expanded PQ encodings.
     pub const fn asymmetric_key_length(self) -> Option<usize> {
-        match self {
-            Self::CompositeMlDsa44P256 => Some(83),
-            Self::CompositeMlDsa44Ed25519 => Some(64),
-            Self::CompositeMlDsa65P384 | Self::CompositeMlDsa87P384 => Some(96),
-            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => Some(32),
-            Self::MlKem512 | Self::MlKem768 | Self::MlKem1024 => Some(64),
-            Self::HybridMlKem768P256 | Self::HybridMlKem768X25519 | Self::HybridMlKem1024P384 => {
-                Some(32)
-            }
-            Self::Rsa2048 => Some(256),
-            Self::Rsa3072 => Some(384),
-            Self::Rsa4096 => Some(512),
-            Self::EcP224 => Some(28),
-            Self::EcP256 | Self::EcK256 | Self::EcBrainpoolP256 | Self::Ed25519 | Self::X25519 => {
-                Some(32)
-            }
-            Self::X448 => Some(56),
-            Self::Ed448 => Some(57),
-            Self::EcP384 | Self::EcBrainpoolP384 => Some(48),
-            Self::EcP521 => Some(66),
-            Self::EcBrainpoolP512 => Some(64),
-            _ => None,
+        if let Ok(kind) = self.signing_key_kind() {
+            return Some(signing_key_length(kind));
+        }
+        if let Some(suite) = self.composite_ml_dsa() {
+            return Some(suite.private_key_length());
+        }
+        if let Some(curve) = self.montgomery_curve() {
+            return Some(montgomery_key_length(curve));
+        }
+        if self.ml_kem().is_some() {
+            Some(64)
+        } else if self.hybrid_kem().is_some() {
+            Some(32)
+        } else {
+            None
         }
     }
 
@@ -261,27 +218,17 @@ impl Algorithm {
     /// This is metadata only and must not be used as a key or wire length.
     pub const fn asymmetric_object_length(self) -> Option<usize> {
         match self {
-            Self::CompositeMlDsa44P256 => Some(83),
-            Self::CompositeMlDsa44Ed25519 => Some(64),
-            Self::CompositeMlDsa65P384 | Self::CompositeMlDsa87P384 => Some(96),
-            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => Some(32),
-            Self::MlKem512 | Self::MlKem768 | Self::MlKem1024 => Some(64),
-            Self::HybridMlKem768P256 | Self::HybridMlKem768X25519 | Self::HybridMlKem1024P384 => {
-                Some(32)
-            }
             Self::Rsa2048 => Some(896),
             Self::Rsa3072 => Some(1_344),
             Self::Rsa4096 => Some(1_792),
-            Self::EcP224 => Some(84),
-            Self::EcP256 | Self::EcK256 | Self::EcBrainpoolP256 => Some(96),
-            Self::EcP384 | Self::EcBrainpoolP384 => Some(144),
-            Self::EcP521 => Some(198),
-            Self::EcBrainpoolP512 => Some(192),
-            Self::Ed25519 => Some(128),
             Self::X25519 => Some(64),
             Self::X448 => Some(112),
+            Self::Ed25519 => Some(128),
             Self::Ed448 => Some(228),
-            _ => None,
+            _ => match self.signing_key_kind() {
+                Ok(KeyKind::Ec(curve)) => Some(3 * curve.field_bytes()),
+                _ => self.asymmetric_key_length(),
+            },
         }
     }
 
@@ -304,6 +251,22 @@ impl Algorithm {
     }
 }
 
+pub(crate) const fn montgomery_key_length(curve: MontgomeryCurve) -> usize {
+    match curve {
+        MontgomeryCurve::X25519 => 32,
+        MontgomeryCurve::X448 => 56,
+    }
+}
+
+pub(crate) const fn signing_key_length(kind: KeyKind) -> usize {
+    match kind {
+        KeyKind::Ec(curve) => curve.field_bytes(),
+        KeyKind::Edwards(curve) => curve.private_key_length(),
+        KeyKind::Rsa { modulus_bits } => modulus_bits / 8,
+        KeyKind::MlDsa(_) => 32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +283,7 @@ mod tests {
         assert_eq!(Algorithm::from_byte(57), Some(Algorithm::X448));
         assert_eq!(Algorithm::from_byte(58), Some(Algorithm::Ed448));
         assert_eq!(Algorithm::from_byte(59), Some(Algorithm::MlDsa44));
+        assert_eq!(Algorithm::from_byte(60), Some(Algorithm::MlDsa65));
         assert_eq!(Algorithm::from_byte(64), Some(Algorithm::MlKem1024));
         assert_eq!(
             Algorithm::from_byte(65),

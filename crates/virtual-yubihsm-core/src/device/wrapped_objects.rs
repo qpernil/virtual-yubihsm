@@ -7,13 +7,8 @@ struct Rfc8410PrivateKeyInfo {
     private_key: OctetString,
 }
 
-fn montgomery_pkcs8(
-    curve: MontgomeryCurve,
-    oid: ObjectIdentifier,
-    secret: &[u8],
-) -> Result<Vec<u8>> {
-    SoftwareMontgomeryKey::from_serialized(curve, secret).map_err(|_| DeviceError::InvalidData)?;
-    let inner = OctetString::new(secret.to_vec())
+fn montgomery_pkcs8(oid: ObjectIdentifier, key: &SoftwareMontgomeryKey) -> Result<Vec<u8>> {
+    let inner = OctetString::new(key.serialized().to_vec())
         .map_err(|_| DeviceError::InvalidData)?
         .to_der()
         .map_err(|_| DeviceError::InvalidData)?;
@@ -33,7 +28,7 @@ fn montgomery_from_pkcs8(
     curve: MontgomeryCurve,
     oid: ObjectIdentifier,
     encoded: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<SoftwareMontgomeryKey> {
     let info = Rfc8410PrivateKeyInfo::from_der(encoded).map_err(|_| DeviceError::InvalidData)?;
     if info.version != 0
         || info.private_key_algorithm.oid != oid
@@ -41,21 +36,15 @@ fn montgomery_from_pkcs8(
     {
         return Err(DeviceError::InvalidData);
     }
-    let secret = OctetString::from_der(info.private_key.as_bytes())
-        .map_err(|_| DeviceError::InvalidData)?
-        .as_bytes()
-        .to_vec();
-    SoftwareMontgomeryKey::from_serialized(curve, &secret).map_err(|_| DeviceError::InvalidData)?;
-    Ok(secret)
+    let secret =
+        OctetString::from_der(info.private_key.as_bytes()).map_err(|_| DeviceError::InvalidData)?;
+    SoftwareMontgomeryKey::from_serialized(curve, secret.as_bytes())
+        .map_err(|_| DeviceError::InvalidData)
 }
 
 pub(super) fn asymmetric_pkcs8(object: &ObjectRecord) -> Result<Vec<u8>> {
     if let Some((curve, oid)) = montgomery_algorithm(object.info.algorithm) {
-        return montgomery_pkcs8(
-            curve,
-            oid,
-            &montgomery_key_for_curve(object, curve)?.serialized(),
-        );
+        return montgomery_pkcs8(oid, montgomery_key_for_curve(object, curve)?);
     }
     signing_key(object)?
         .to_pkcs8_der()
@@ -68,12 +57,9 @@ pub(super) fn asymmetric_material_from_pkcs8(
     encoded: &[u8],
 ) -> Result<ObjectMaterial> {
     if let Some((curve, oid)) = montgomery_algorithm(algorithm as u8) {
-        let serialized = montgomery_from_pkcs8(curve, oid, encoded)?;
-        return SoftwareMontgomeryKey::from_serialized(curve, &serialized)
-            .map(ObjectMaterial::MontgomeryKey)
-            .map_err(|_| DeviceError::InvalidData);
+        return montgomery_from_pkcs8(curve, oid, encoded).map(ObjectMaterial::MontgomeryKey);
     }
-    let key = SoftwareSigningKey::from_pkcs8_der_for_kind(asymmetric_key_kind(algorithm)?, encoded)
+    let key = SoftwareSigningKey::from_pkcs8_der_for_kind(algorithm.signing_key_kind()?, encoded)
         .map_err(|_| DeviceError::InvalidData)?;
     if algorithm.is_rsa_key() {
         let SoftwarePublicKey::Rsa { modulus, exponent } = key.public_key() else {
@@ -140,28 +126,16 @@ fn validate_wrapped_object(object: &ObjectRecord) -> Result<()> {
         (ObjectType::WrapKey, ObjectMaterial::SigningKey(value)) if algorithm.is_rsa_key() => {
             matches!(value, SoftwareSigningKey::Rsa(_))
         }
-        (ObjectType::WrapKey, ObjectMaterial::Secret(value)) => {
-            matches!(
-                algorithm,
-                Algorithm::Aes128CcmWrap | Algorithm::Aes192CcmWrap | Algorithm::Aes256CcmWrap
-            ) && algorithm.aes_key_length() == Some(value.len())
+        (ObjectType::WrapKey | ObjectType::SymmetricKey, ObjectMaterial::Secret(value))
+        | (ObjectType::OtpAeadKey, ObjectMaterial::OtpAeadKey { key: value, .. }) => {
+            object
+                .info
+                .object_type
+                .aes_key_length(object.info.algorithm)?
+                == value.len()
         }
         (ObjectType::HmacKey, ObjectMaterial::Secret(value)) => {
             algorithm.hmac_object_length().is_some() && (1..=128).contains(&value.len())
-        }
-        (ObjectType::OtpAeadKey, ObjectMaterial::OtpAeadKey { key, .. }) => {
-            matches!(
-                algorithm,
-                Algorithm::Aes128YubicoOtp
-                    | Algorithm::Aes192YubicoOtp
-                    | Algorithm::Aes256YubicoOtp
-            ) && algorithm.aes_key_length() == Some(key.len())
-        }
-        (ObjectType::SymmetricKey, ObjectMaterial::Secret(value)) => {
-            matches!(
-                algorithm,
-                Algorithm::Aes128 | Algorithm::Aes192 | Algorithm::Aes256
-            ) && algorithm.aes_key_length() == Some(value.len())
         }
         (ObjectType::PublicWrapKey, ObjectMaterial::Public(value)) => {
             algorithm.is_rsa_key() && algorithm.asymmetric_key_length() == Some(value.len())
@@ -408,7 +382,6 @@ pub(super) fn decode_wrapped_object(data: &[u8]) -> Result<ObjectRecord> {
         material,
     };
     record.normalize_info_length()?;
-    record.validate()?;
     if encode_wrapped_object(&record)? != data {
         return Err(DeviceError::InvalidData);
     }
@@ -421,15 +394,6 @@ pub(super) fn rsa_oaep_hash(algorithm: u8) -> Result<RsaHashAlgorithm> {
         Some(Algorithm::RsaOaepSha256) => Ok(RsaHashAlgorithm::Sha256),
         Some(Algorithm::RsaOaepSha384) => Ok(RsaHashAlgorithm::Sha384),
         Some(Algorithm::RsaOaepSha512) => Ok(RsaHashAlgorithm::Sha512),
-        _ => Err(DeviceError::InvalidData),
-    }
-}
-
-pub(super) fn rsa_wrap_aes_length(algorithm: u8) -> Result<usize> {
-    match Algorithm::from_byte(algorithm) {
-        Some(Algorithm::Aes128) => Ok(16),
-        Some(Algorithm::Aes192) => Ok(24),
-        Some(Algorithm::Aes256) => Ok(32),
         _ => Err(DeviceError::InvalidData),
     }
 }

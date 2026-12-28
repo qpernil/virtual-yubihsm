@@ -29,29 +29,14 @@ fn compiled_firmware_profile_advertises_only_enabled_algorithms_and_commands() {
     let info =
         device.execute_plain(&Frame::new(CommandCode::GetDeviceInfo as u8, Vec::new()).unwrap());
     let algorithms = &info.data[9..];
-    for algorithm in [Algorithm::X25519, Algorithm::X448, Algorithm::Ed448] {
-        assert_eq!(
-            algorithms.contains(&(algorithm as u8)),
-            firmware.extended_curves()
-        );
+    let mut expected: Vec<u8> = (1..=55).collect();
+    if firmware.extended_curves() {
+        expected.extend(56..=58);
     }
-    for algorithm in [
-        Algorithm::MlDsa44,
-        Algorithm::MlDsa65,
-        Algorithm::MlDsa87,
-        Algorithm::MlKem512,
-        Algorithm::MlKem768,
-        Algorithm::MlKem1024,
-        Algorithm::CompositeMlDsa44P256,
-        Algorithm::CompositeMlDsa65P384,
-        Algorithm::CompositeMlDsa87P384,
-        Algorithm::CompositeMlDsa44Ed25519,
-    ] {
-        assert_eq!(
-            algorithms.contains(&(algorithm as u8)),
-            firmware.post_quantum()
-        );
+    if firmware.post_quantum() {
+        expected.extend(59..=71);
     }
+    assert_eq!(algorithms, expected);
 
     let command_options = device.execute_inner(
         authorization,
@@ -172,10 +157,45 @@ fn overlong_encoded_request_is_rejected_before_dispatch() {
     .encode();
     request.push(0);
 
+    let error = Frame::error(DeviceError::WrongLength).encode();
+    assert_eq!(device.handle_encoded(&request), error);
     assert_eq!(
-        device.handle_encoded(&request),
-        Frame::error(DeviceError::WrongLength).encode()
+        device.handle_encoded_with(&request, |_, _| unreachable!()),
+        error
     );
+    assert_eq!(
+        device.handle_encoded_observing(&request, |_, _, _| unreachable!()),
+        error
+    );
+}
+
+#[test]
+fn generate_commands_reject_supplied_material_before_creating_objects() {
+    let mut device = Device::factory_default(DeviceConfig::default());
+    let admin = device.session_authorization(1).unwrap();
+    let before = device.persistent_state().unwrap();
+    for (command, algorithm, extra_header_bytes) in [
+        (CommandCode::GenerateAsymmetricKey, Algorithm::EcP256, 0),
+        (CommandCode::GenerateSymmetricKey, Algorithm::Aes128, 0),
+        (CommandCode::GenerateHmacKey, Algorithm::HmacSha256, 0),
+        (CommandCode::GenerateWrapKey, Algorithm::Aes128CcmWrap, 8),
+        (
+            CommandCode::GenerateOtpAeadKey,
+            Algorithm::Aes128YubicoOtp,
+            4,
+        ),
+    ] {
+        let mut data = object_header(42, b"generate", 1, CapabilitySet::NONE, algorithm as u8);
+        data.resize(data.len() + extra_header_bytes, 0);
+        data.push(1);
+        let frame = Frame::new(command as u8, data).unwrap();
+        assert_eq!(
+            device.execute_inner(admin, &frame),
+            Frame::error(DeviceError::WrongLength),
+            "{command:?}"
+        );
+    }
+    assert_eq!(device.persistent_state().unwrap(), before);
 }
 
 #[test]
