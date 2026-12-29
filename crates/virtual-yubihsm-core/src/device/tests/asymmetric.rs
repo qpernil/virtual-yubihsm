@@ -2,6 +2,159 @@ use super::*;
 use software_key_core::software_signing::SignatureScheme;
 
 #[test]
+fn custom_attestation_uses_the_issuer_subject_and_the_target_key() {
+    use x509_cert::Certificate;
+
+    let mut device = Device::factory_default(DeviceConfig::default());
+    let admin = device.session_authorization(1).unwrap();
+    let target = 0x00ad_u16;
+    let generate = generate_asymmetric_key_request(
+        target,
+        1,
+        CapabilitySet::from_capabilities([Capability::SignEcdsa]),
+        Algorithm::EcP256 as u8,
+    );
+    assert_eq!(
+        device.execute_inner(admin, &generate).data,
+        target.to_be_bytes()
+    );
+    let target_object = device.asymmetric_object(admin, target).unwrap();
+    let target_spki = object_subject_public_key_info(target_object).unwrap();
+    let target_info = target_object.info.clone();
+    let attest = |id: u16, issuer: u16| {
+        Frame::new(
+            CommandCode::SignAttestationCertificate as u8,
+            [id.to_be_bytes(), issuer.to_be_bytes()].concat(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        device.execute_inner(admin, &attest(target, target)),
+        Frame::error(DeviceError::InsufficientPermissions)
+    );
+
+    for (id, algorithm, scheme, oid) in [
+        (
+            0x0300_u16,
+            Algorithm::Rsa2048,
+            SignatureScheme::RsaPkcs1Sha256,
+            "1.2.840.113549.1.1.11",
+        ),
+        (
+            0x0200,
+            Algorithm::EcP256,
+            SignatureScheme::EcdsaP256Sha256,
+            "1.2.840.10045.4.3.2",
+        ),
+    ] {
+        let generate = generate_asymmetric_key_request(
+            id,
+            1,
+            CapabilitySet::from_capabilities([Capability::SignAttestationCertificate]),
+            algorithm as u8,
+        );
+        assert_eq!(
+            device.execute_inner(admin, &generate).data,
+            id.to_be_bytes()
+        );
+        // The device-issued certificate has distinct names and its own key metadata.
+        let der = device.execute_inner(admin, &attest(id, 0)).data;
+        let issuer = Certificate::from_der(&der).unwrap();
+        let issuer_tbs = issuer.tbs_certificate();
+        assert_ne!(issuer_tbs.subject(), issuer_tbs.issuer());
+        let mut data = object_header(
+            id,
+            b"issuer",
+            2,
+            CapabilitySet::NONE,
+            Algorithm::OpaqueX509Certificate as u8,
+        );
+        data.extend(der);
+        let put = Frame::new(CommandCode::PutOpaque as u8, data).unwrap();
+        assert_eq!(device.execute_inner(admin, &put).data, id.to_be_bytes());
+
+        let request = attest(target, id);
+        let restricted = SessionAuthorization {
+            domains: 1,
+            ..admin
+        };
+        assert_eq!(
+            device.execute_inner(restricted, &request),
+            Frame::error(DeviceError::ObjectNotFound)
+        );
+        let response = device.execute_inner(admin, &request);
+        assert_eq!(
+            response.command,
+            CommandCode::SignAttestationCertificate as u8 | 0x80
+        );
+        let cert = Certificate::from_der(&response.data).unwrap();
+        let tbs = cert.tbs_certificate();
+        assert_eq!(tbs.issuer(), issuer_tbs.subject());
+        assert_eq!(tbs.validity(), issuer_tbs.validity());
+        assert_eq!(
+            tbs.subject().to_string(),
+            "CN=YubiHSM Attestation id:0x00ad"
+        );
+        assert_eq!(tbs.subject_public_key_info(), &target_spki);
+        let second = Certificate::from_der(&device.execute_inner(admin, &request).data).unwrap();
+        assert_ne!(
+            tbs.serial_number(),
+            second.tbs_certificate().serial_number()
+        );
+        assert_attestation_metadata(tbs, &device.config, &target_info);
+
+        assert_eq!(cert.signature_algorithm(), tbs.signature());
+        assert_eq!(
+            cert.signature_algorithm().oid,
+            ObjectIdentifier::new_unwrap(oid)
+        );
+        let signature = cert.signature().as_bytes().unwrap();
+        let raw;
+        let signature = if algorithm == Algorithm::EcP256 {
+            raw = software_key_core::software_signing::ecdsa_signature_from_der(signature, 32)
+                .unwrap();
+            &raw[..]
+        } else {
+            signature
+        };
+        let key = signing_key(device.asymmetric_object(admin, id).unwrap()).unwrap();
+        key.public_key()
+            .verify_message(scheme, &tbs.to_der().unwrap(), signature)
+            .unwrap();
+    }
+}
+
+fn assert_attestation_metadata(tbs: &TbsCertificate, config: &DeviceConfig, target: &ObjectInfo) {
+    let metadata = |suffix| {
+        let oid = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.41482.4")
+            .push_arc(suffix)
+            .unwrap();
+        let mut matching = tbs
+            .extensions()
+            .unwrap()
+            .iter()
+            .filter(|ext| ext.extn_id == oid);
+        let value = matching.next().unwrap().extn_value.as_bytes();
+        assert_eq!(matching.next(), None);
+        value
+    };
+    assert_eq!(
+        OctetString::from_der(metadata(1)).unwrap().as_bytes(),
+        config.version
+    );
+    assert_eq!(u32::from_der(metadata(2)).unwrap(), config.serial);
+    let bits = |suffix| BitString::from_der(metadata(suffix)).unwrap();
+    assert_eq!(bits(3).as_bytes().unwrap(), &[target.origin]);
+    assert_eq!(bits(4).as_bytes().unwrap(), target.domains.to_be_bytes());
+    assert_eq!(bits(5).as_bytes().unwrap(), target.capabilities.to_bytes());
+    assert_eq!(u16::from_der(metadata(6)).unwrap(), target.id);
+    assert_eq!(
+        String::from_der(metadata(9)).unwrap().as_bytes(),
+        target.label
+    );
+}
+
+#[test]
 fn sign_ecdsa_rejects_oversized_digests_for_each_curve() {
     for (algorithm, length) in [
         (Algorithm::EcP224, 32),

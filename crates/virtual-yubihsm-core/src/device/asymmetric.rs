@@ -256,7 +256,9 @@ impl Device {
             )
         } else {
             let attesting = self.asymmetric_object(authorization, attesting_id)?;
-            if attesting.info.algorithm != Algorithm::EcP256 as u8 {
+            let algorithm =
+                Algorithm::from_byte(attesting.info.algorithm).ok_or(DeviceError::InvalidData)?;
+            if algorithm != Algorithm::EcP256 && !algorithm.is_rsa_key() {
                 return Err(DeviceError::InvalidData);
             }
             (
@@ -266,12 +268,11 @@ impl Device {
         };
         let signer =
             CertificateSigner::from_key(attesting_private).map_err(|_| DeviceError::InvalidData)?;
-        let mut subject = Name::from_str(&format!("CN=Virtual YubiHSM Key {target_id}"))
+        let subject = Name::from_str(&format!("CN=YubiHSM Attestation id:0x{target_id:04x}"))
             .map_err(|_| DeviceError::InvalidData)?;
         let mut issuer = Name::from_str(&issuer).map_err(|_| DeviceError::InvalidData)?;
         let mut validity = Validity::from_now(Duration::from_secs(10 * 365 * 86_400))
             .map_err(|_| DeviceError::StorageFailed)?;
-        let mut template_extensions = Vec::new();
         if attesting_id != 0
             && let Some(template) = self.objects.get(&ObjectKey {
                 object_type: ObjectType::Opaque,
@@ -288,10 +289,9 @@ impl Device {
             let certificate =
                 x509_cert::Certificate::from_der(encoded).map_err(|_| DeviceError::InvalidData)?;
             let tbs = certificate.tbs_certificate();
-            subject = tbs.subject().clone();
-            issuer = tbs.issuer().clone();
+            // The issuer certificate describes the signer. Its extensions belong to that key.
+            issuer = tbs.subject().clone();
             validity = *tbs.validity();
-            template_extensions = tbs.extensions().cloned().unwrap_or_default();
         }
         let algorithm =
             Algorithm::from_byte(target_info.algorithm).ok_or(DeviceError::InvalidData)?;
@@ -303,13 +303,13 @@ impl Device {
                 Algorithm::Ecdh | Algorithm::X25519 | Algorithm::X448
             ) || algorithm.is_weierstrass_key(),
             key_encipherment: algorithm.is_rsa_key(),
-            template_extensions,
-            metadata_extensions: attestation_metadata_extensions(&self.config, &target_info)?,
+            metadata_extensions: attestation_metadata_extensions(&self.config, &target_info)
+                .map_err(|_| DeviceError::InvalidData)?,
         };
-        let mut serial = [0_u8; 8];
-        serial[..4].copy_from_slice(&self.config.serial.to_be_bytes());
-        serial[4..6].copy_from_slice(&target_id.to_be_bytes());
-        serial[6..].copy_from_slice(&attesting_id.to_be_bytes());
+        let mut serial = [0_u8; 16];
+        while serial[0] == 0 {
+            getrandom::fill(&mut serial).map_err(|_| DeviceError::StorageFailed)?;
+        }
         let builder = CertificateBuilder::new(
             profile,
             SerialNumber::new(&serial).map_err(|_| DeviceError::InvalidData)?,

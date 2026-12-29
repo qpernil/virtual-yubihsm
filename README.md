@@ -246,8 +246,8 @@ generate a replacement and revoke the old credential before resuming.
   symmetric key material as a virtual extension;
 - Yubico OTP AES-128/192/256 AEAD keys, credential creation/randomization,
   rewrapping and OTP decryption with private-ID and CRC validation;
-- generated-key attestation certificates signed by the built-in P-256 device
-  identity or a domain-authorized P-256 attestation key;
+- [generated-key attestation](#key-attestation) signed by the built-in P-256
+  device identity or a domain-authorized P-256 or RSA key;
 - force-audit, per-command audit, algorithm-toggle and FIPS-mode options,
   chained log entries and log-index reclamation;
 - versioned CBOR persistence of objects, device identity, sequence metadata,
@@ -274,6 +274,28 @@ representation is the strict canonical CBOR format described in the
 [wrapped-object format](docs/wrapped-object-format.md). It is versioned only for
 virtual-device round-trips and is intentionally separate from physical
 YubiHSM internal object serialization.
+
+### Key attestation
+
+`SignAttestationCertificate` uses the built-in identity for attesting ID zero.
+A user attesting key must have the `sign-attestation-certificate` capability.
+P-256 uses ECDSA with SHA-256. RSA-2048, RSA-3072 and RSA-4096 use PKCS #1
+v1.5 with SHA-256.
+
+The subject identifies the target key, for example
+`CN=YubiHSM Attestation id:0x560d`, following
+[Yubico's sample certificate](https://github.com/Yubico/yubihsm-shell/blob/d4e2d5cc214d933744138e3c3a3c521fa7e36172/resources/tests/bash/test_x509template.pem).
+The emulator formats the ID as four lowercase hexadecimal digits. Each
+certificate has a fresh random 16-byte serial number. The public key and
+key metadata come from the target. The [YubiHSM extensions](https://docs.yubico.com/hardware/oid/oid-product-arc.html)
+use DER-encoded values. Binary labels that cannot be encoded as UTF-8 use
+an OCTET STRING.
+
+If a user attesting key has a same-ID opaque X.509 certificate, the session
+must also be able to see it. Its complete subject becomes the issuer and its
+validity period is copied. Its extensions are not inherited. In the absence
+of a certificate the emulator supplies a virtual issuer name and ten-year
+validity.
 
 ## Persistence
 

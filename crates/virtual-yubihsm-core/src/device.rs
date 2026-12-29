@@ -189,7 +189,6 @@ struct AttestationProfile {
     issuer: Name,
     key_agreement: bool,
     key_encipherment: bool,
-    template_extensions: Vec<Extension>,
     metadata_extensions: Vec<Extension>,
 }
 
@@ -208,24 +207,22 @@ impl BuilderProfile for AttestationProfile {
         _issuer_key: spki::SubjectPublicKeyInfoRef<'_>,
         tbs: &TbsCertificate,
     ) -> x509_cert::builder::Result<Vec<Extension>> {
-        let mut extensions = self.template_extensions.clone();
-        if extensions.is_empty() {
-            extensions.push(
-                BasicConstraints {
-                    ca: false,
-                    path_len_constraint: None,
-                }
-                .to_extension(tbs.subject(), &extensions)?,
-            );
-            let mut usages = KeyUsages::DigitalSignature.into();
-            if self.key_agreement {
-                usages |= KeyUsages::KeyAgreement;
+        let mut extensions = Vec::new();
+        extensions.push(
+            BasicConstraints {
+                ca: false,
+                path_len_constraint: None,
             }
-            if self.key_encipherment {
-                usages |= KeyUsages::KeyEncipherment;
-            }
-            extensions.push(KeyUsage(usages).to_extension(tbs.subject(), &extensions)?);
+            .to_extension(tbs.subject(), &extensions)?,
+        );
+        let mut usages = KeyUsages::DigitalSignature.into();
+        if self.key_agreement {
+            usages |= KeyUsages::KeyAgreement;
         }
+        if self.key_encipherment {
+            usages |= KeyUsages::KeyEncipherment;
+        }
+        extensions.push(KeyUsage(usages).to_extension(tbs.subject(), &extensions)?);
         extensions.extend(self.metadata_extensions.clone());
         Ok(extensions)
     }
@@ -1567,28 +1564,30 @@ fn object_subject_public_key_info(object: &ObjectRecord) -> Result<SubjectPublic
 fn attestation_metadata_extensions(
     config: &DeviceConfig,
     target: &ObjectInfo,
-) -> Result<Vec<Extension>> {
-    const PREFIX: &str = "1.3.6.1.4.1.41482.4";
-    let values = [
-        (1, config.version.to_vec()),
-        (2, config.serial.to_be_bytes().to_vec()),
-        (3, vec![target.origin]),
-        (4, target.domains.to_be_bytes().to_vec()),
-        (5, target.capabilities.to_bytes().to_vec()),
-        (6, target.id.to_be_bytes().to_vec()),
-        (9, target.label.clone()),
-    ];
-    values
-        .into_iter()
-        .map(|(suffix, value)| {
-            Ok(Extension {
-                extn_id: ObjectIdentifier::new(&format!("{PREFIX}.{suffix}"))
-                    .map_err(|_| DeviceError::InvalidData)?,
-                critical: false,
-                extn_value: OctetString::new(value).map_err(|_| DeviceError::InvalidData)?,
-            })
+) -> der::Result<Vec<Extension>> {
+    const PREFIX: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.41482.4");
+    // Each X.509 extnValue wraps a complete DER value, including its tag and length.
+    let extension = |suffix, value| -> der::Result<Extension> {
+        Ok(Extension {
+            extn_id: PREFIX.push_arc(suffix)?,
+            critical: false,
+            extn_value: OctetString::new(value)?,
         })
-        .collect()
+    };
+    let label = match std::str::from_utf8(&target.label) {
+        Ok(text) => text.to_der()?,
+        Err(_) => der::asn1::OctetStringRef::new(&target.label)?.to_der()?,
+    };
+    let bits = |bytes: &[u8]| BitString::from_bytes(bytes)?.to_der();
+    Ok(vec![
+        extension(1, OctetString::new(config.version)?.to_der()?)?,
+        extension(2, config.serial.to_der()?)?,
+        extension(3, bits(&[target.origin])?)?,
+        extension(4, bits(&target.domains.to_be_bytes())?)?,
+        extension(5, bits(&target.capabilities.to_bytes())?)?,
+        extension(6, target.id.to_der()?)?,
+        extension(9, label)?,
+    ])
 }
 
 fn rsa_key(object: &ObjectRecord) -> Result<&SoftwareSigningKey> {
