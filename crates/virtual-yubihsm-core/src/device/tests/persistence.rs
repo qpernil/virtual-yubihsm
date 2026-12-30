@@ -90,6 +90,36 @@ fn persistent_state_round_trips_objects_options_audit_and_device_identity() {
 }
 
 #[test]
+fn snapshots_keep_the_device_key_encoding_and_zeroizing_ownership() {
+    fn guarded(_: &impl zeroize::ZeroizeOnDrop) {}
+    let config = DeviceConfig::default();
+    let mut device =
+        Device::factory_default_with_device_static_private(config.clone(), [7; 32]).unwrap();
+    let record = wrapped_test_record(
+        42,
+        ObjectType::Opaque,
+        Algorithm::OpaqueData,
+        ObjectMaterial::Opaque(vec![0xab; 5000]),
+    );
+    device.provision_object(record).unwrap();
+    let mut image = device.persistent_state().unwrap();
+    guarded(&image);
+    let state: PersistentState = ciborium::from_reader(image.as_slice()).unwrap();
+    guarded(&state.device_static_private);
+    assert_eq!(
+        secret_cbor::encode(&state.device_static_private).unwrap(),
+        secret_cbor::encode(&[7u8; 32]).unwrap()
+    );
+    let restored = Device::from_persistent_state(config.clone(), &image).unwrap();
+    assert_eq!(image, restored.persistent_state().unwrap());
+    image.push(0);
+    assert_eq!(
+        Device::from_persistent_state(config, &image).unwrap_err(),
+        DeviceError::InvalidData
+    );
+}
+
+#[test]
 fn persistent_state_uses_the_running_firmware_configuration() {
     let current = DeviceConfig::default();
     let mut previous = current.clone();
@@ -216,6 +246,56 @@ fn version_two_state_migrates_measured_object_lengths() {
             .length,
         128
     );
+}
+
+#[test]
+fn log_index_reclaims_only_the_acknowledged_prefix_across_rollover_and_restart() {
+    let config = DeviceConfig {
+        log_capacity: 3,
+        ..DeviceConfig::default()
+    };
+    let mut device = Device::factory_default(config.clone());
+    let admin = device.session_authorization(1).unwrap();
+    device.audit.next_number = u16::MAX;
+    device.options.force_audit = OPTION_ON;
+    device
+        .options
+        .command_audit
+        .insert(CommandCode::GetStorageInfo as u8, OPTION_ON);
+    let read = Frame::new(CommandCode::GetStorageInfo as u8, []).unwrap();
+    let ack = |index: u16| Frame::new(CommandCode::SetLogIndex as u8, index.to_be_bytes()).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            device.execute_inner(admin, &read).command,
+            read.command | 0x80
+        );
+    }
+    assert_eq!(
+        device.execute_inner(admin, &read),
+        Frame::error(DeviceError::LogFull)
+    );
+    let original = device.audit.entries.clone();
+    assert_eq!(
+        original.iter().map(|e| e.number).collect::<Vec<_>>(),
+        [u16::MAX, 1, 2]
+    );
+    let mut device =
+        Device::from_persistent_state(config, &device.persistent_state().unwrap()).unwrap();
+    for index in [u16::MAX, u16::MAX, 3] {
+        assert_eq!(
+            device.execute_inner(admin, &ack(index)),
+            Frame::response(CommandCode::SetLogIndex as u8, [])
+        );
+        assert_eq!(device.audit.entries, original[1..]);
+    }
+    assert_eq!(
+        device.execute_inner(admin, &read).command,
+        read.command | 0x80
+    );
+    assert_eq!(device.audit.entries[2].number, 3);
+    device.execute_inner(admin, &ack(2));
+    assert_eq!(device.audit.entries.len(), 1);
+    assert_eq!(device.audit.entries[0].number, 3);
 }
 
 #[test]

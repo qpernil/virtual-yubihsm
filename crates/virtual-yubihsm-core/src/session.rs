@@ -184,7 +184,9 @@ impl SecureSession {
     /// Encrypt and authenticate the response using the same message counter.
     pub(crate) fn encrypt_response(&mut self, response: &Frame) -> Result<Frame> {
         let iv = encrypt_block(&self.s_enc[..], &self.counter)?;
-        let ciphertext = cbc_encrypt(&self.s_enc[..], &iv, &pad(&response.encode()))?;
+        let encoded = Zeroizing::new(response.encode());
+        let padded = Zeroizing::new(pad(&encoded));
+        let ciphertext = cbc_encrypt(&self.s_enc[..], &iv, &padded)?;
         let mut data = Vec::with_capacity(1 + ciphertext.len() + MAC_LENGTH);
         data.push(self.sid);
         data.extend_from_slice(&ciphertext);

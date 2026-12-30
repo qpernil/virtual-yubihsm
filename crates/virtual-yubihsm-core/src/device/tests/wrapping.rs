@@ -1,4 +1,5 @@
 use super::*;
+use ciborium::Value as CborValue;
 
 #[test]
 fn public_wrap_import_validates_before_mutating_the_store_or_sequence() {
@@ -308,6 +309,33 @@ fn wrapped_object_cbor_v1_round_trips_every_material_representation() {
 }
 
 #[test]
+fn wrapped_plaintext_preserves_v1_bytes_across_buffer_growth() {
+    let record = wrapped_test_record(
+        120,
+        ObjectType::Opaque,
+        Algorithm::OpaqueData,
+        ObjectMaterial::Opaque(vec![0x5a; 5000]),
+    );
+    let encoded: Zeroizing<Vec<u8>> = encode_wrapped_object(&record).unwrap();
+    let mut expected = b"\x8b\x76virtual-yubihsm-object\x01\x01\x18\x78\x19\x80\x01\x48".to_vec();
+    expected.extend_from_slice(&record.info.capabilities.to_bytes());
+    expected.extend_from_slice(b"\x18\x1e\x02\x4ewrapped\x00object\x48");
+    expected.extend_from_slice(&record.info.delegated_capabilities.to_bytes());
+    expected.extend_from_slice(b"\x82\x02\x59\x13\x88");
+    expected.extend(std::iter::repeat_n(0x5a, 5000));
+    assert_eq!(encoded.as_slice(), expected.as_slice());
+    assert_eq!(
+        decode_wrapped_object(&expected).unwrap().material,
+        record.material
+    );
+    expected.pop();
+    assert_eq!(
+        decode_wrapped_object(&expected),
+        Err(DeviceError::InvalidData)
+    );
+}
+
+#[test]
 fn wrapped_object_cbor_v1_rejects_noncanonical_and_mismatched_records() {
     let record = wrapped_test_record(
         120,
@@ -337,7 +365,7 @@ fn wrapped_object_cbor_v1_rejects_noncanonical_and_mismatched_records() {
         Err(DeviceError::InvalidData)
     );
 
-    let mut input = Cursor::new(&encoded);
+    let mut input = std::io::Cursor::new(&encoded);
     let mut value: CborValue = ciborium::from_reader(&mut input).unwrap();
     let CborValue::Array(fields) = &mut value else {
         panic!("wrapped object was not a CBOR array");

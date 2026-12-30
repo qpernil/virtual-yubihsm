@@ -332,8 +332,13 @@ impl ObjectRecord {
                         .asymmetric_key_length()
                         .ok_or(DeviceError::InvalidData)?
                         / 2;
-                    let mut encoded = left_pad(&p, component_length)?;
-                    encoded.extend_from_slice(&left_pad(&q, component_length)?);
+                    if p.len() > component_length || q.len() > component_length {
+                        return Err(DeviceError::InvalidData);
+                    }
+                    let mut encoded = vec![0; 2 * component_length];
+                    let (first, second) = encoded.split_at_mut(component_length);
+                    first[component_length - p.len()..].copy_from_slice(&p);
+                    second[component_length - q.len()..].copy_from_slice(&q);
                     encoded
                 } else {
                     key.serialized()
@@ -484,15 +489,6 @@ pub(crate) fn decode_non_rsa_private_key(
     SoftwareSigningKey::from_serialized_for_kind(algorithm.signing_key_kind()?, encoded)
         .map(ObjectMaterial::SigningKey)
         .map_err(|_| DeviceError::InvalidData)
-}
-
-fn left_pad(value: &[u8], length: usize) -> Result<Vec<u8>> {
-    if value.len() > length {
-        return Err(DeviceError::InvalidData);
-    }
-    let mut padded = vec![0; length];
-    padded[length - value.len()..].copy_from_slice(value);
-    Ok(padded)
 }
 
 #[test]

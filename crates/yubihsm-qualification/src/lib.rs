@@ -2911,6 +2911,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn denied_secure_command_has_the_same_audit_entry_as_direct_execution() {
+        let mut transport = InProcessTransport::factory_default();
+        let credentials = Credentials::from_password(1, b"password");
+        let mut admin = SymmetricSession::open(&mut transport, &credentials).unwrap();
+        let keys = [0x42; 32];
+        let put = put_authentication_key(23, 1, CapabilitySet::NONE, CapabilitySet::NONE, &keys);
+        let response = admin.command(&mut transport, put).unwrap();
+        expect_response(&response, CommandCode::PutAuthenticationKey).unwrap();
+        let random = CommandCode::GetPseudoRandom as u8;
+        let enable = Frame::new(
+            CommandCode::SetOption as u8,
+            [OPTION_COMMAND_AUDIT, 0, 2, random, OPTION_ON],
+        )
+        .unwrap();
+        let response = admin.command(&mut transport, enable).unwrap();
+        expect_response(&response, CommandCode::SetOption).unwrap();
+
+        let credentials = Credentials::from_static_keys(23, keys);
+        let mut restricted = SymmetricSession::open(&mut transport, &credentials).unwrap();
+        let request = Frame::new(random, 32_u16.to_be_bytes()).unwrap();
+        let mut direct = Device::from_persistent_state(
+            DeviceConfig::default(),
+            &transport.device().persistent_state().unwrap(),
+        )
+        .unwrap();
+        let denied = direct.execute_inner(direct.session_authorization(23).unwrap(), &request);
+        assert_eq!(denied, Frame::error(DeviceError::InsufficientPermissions));
+        assert_eq!(restricted.command(&mut transport, request).unwrap(), denied);
+
+        let read_log = Frame::new(CommandCode::GetLogEntries as u8, []).unwrap();
+        let expected = direct.execute_inner(direct.session_authorization(1).unwrap(), &read_log);
+        assert_eq!(expected.data[4], 1);
+        assert_eq!(expected.data[7], random);
+        assert_eq!(
+            expected.data[16],
+            DeviceError::InsufficientPermissions as u8
+        );
+        assert_eq!(admin.command(&mut transport, read_log).unwrap(), expected);
+        restricted.close(&mut transport).unwrap();
+        admin.close(&mut transport).unwrap();
+    }
+
+    #[test]
     fn factory_core_passes_the_complete_ephemeral_profile() {
         let mut transport = InProcessTransport::factory_default();
         let credentials = Credentials::from_password(1, b"password");

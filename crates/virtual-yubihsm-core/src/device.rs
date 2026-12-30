@@ -1,6 +1,7 @@
 mod administration;
 mod asymmetric;
 mod authorization;
+mod secret_cbor;
 mod session_objects;
 mod symmetric;
 mod wrapped_objects;
@@ -23,7 +24,6 @@ use crate::{
     },
     wire::{Reader as WireReader, decode as decode_request},
 };
-use ciborium::Value as CborValue;
 use const_oid::ObjectIdentifier;
 use der::{
     Decode, Encode, Sequence,
@@ -46,8 +46,8 @@ use software_key_core::{
     },
 };
 use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
-use std::{collections::BTreeMap, io::Cursor};
 use std::{
+    collections::BTreeMap,
     str::FromStr,
     time::{Duration, Instant},
 };
@@ -148,13 +148,17 @@ struct AuditState {
     unlogged_authentication: u16,
 }
 
+#[derive(Clone, Deserialize, Serialize, zeroize::ZeroizeOnDrop)]
+#[serde(transparent)]
+struct StoredDeviceKey([u8; 32]);
+
 #[derive(Clone, Deserialize, Serialize)]
 struct PersistentState {
     schema: String,
     version: u16,
     config: DeviceConfig,
     objects: Vec<StoredObjectRecord>,
-    device_static_private: [u8; 32],
+    device_static_private: StoredDeviceKey,
     state_epoch: u64,
     sequence_history: SequenceHistory,
     options: DeviceOptions,
@@ -269,27 +273,29 @@ impl std::fmt::Debug for Device {
 
 impl Device {
     pub fn factory_default(config: DeviceConfig) -> Self {
-        Self::factory_default_with_device_static_private(
+        Self::factory_with_key(
             config,
-            random_device_static_private().expect("operating-system random source unavailable"),
+            random_secret_key().expect("operating-system random source unavailable"),
         )
-        .expect("generated P-256 device key is invalid")
     }
 
     /// Construct a device with an explicitly supplied P-256 static key.
     ///
     /// This is primarily useful for persisted device identities and
-    /// deterministic compatibility fixtures. The key is copied into
-    /// zeroizing device storage and is never exposed again.
+    /// deterministic compatibility fixtures. The caller owns the input
+    /// bytes. Snapshots include the device key.
     pub fn factory_default_with_device_static_private(
         config: DeviceConfig,
         device_static_private: [u8; 32],
     ) -> Result<Self> {
-        let device_static_private = SoftwareSigningKey::from_serialized_for_kind(
-            KeyKind::Ec(EcCurve::P256),
-            &device_static_private,
-        )
-        .map_err(|_| DeviceError::InvalidData)?;
+        let encoded = Zeroizing::new(device_static_private);
+        let key =
+            SoftwareSigningKey::from_serialized_for_kind(KeyKind::Ec(EcCurve::P256), &encoded[..])
+                .map_err(|_| DeviceError::InvalidData)?;
+        Ok(Self::factory_with_key(config, key))
+    }
+
+    fn factory_with_key(config: DeviceConfig, device_static_private: SoftwareSigningKey) -> Self {
         let mut device = Self {
             config,
             objects: BTreeMap::new(),
@@ -305,7 +311,7 @@ impl Device {
             persistent_change: false,
         };
         device.install_factory_authentication_key();
-        Ok(device)
+        device
     }
 
     /// Process one complete YubiHSM connector message.
@@ -600,22 +606,26 @@ impl Device {
         if !entry.authenticated {
             return Err(DeviceError::InvalidSession);
         }
-        let inner = entry.secure.decrypt_request(request)?;
-        let authorization_error = CommandCode::from_byte(inner.command)
+        let inner = Zeroizing::new(entry.secure.decrypt_request(request)?);
+        // Only authorized commands may reach an override. Send denials
+        // through normal dispatch for the same audit and log-full policy
+        // as direct execution.
+        let may_override = CommandCode::from_byte(inner.command)
             .and_then(CommandCode::required_session_capability)
-            .and_then(|required| entry.authorization.require_capability(required).err());
-        let handled_response = match authorization_error {
-            Some(error) => Some(Frame::error(error)),
-            None => handler(entry.authorization, &inner),
+            .is_none_or(|required| entry.authorization.capabilities.contains(required));
+        let handled_response = if may_override {
+            handler(entry.authorization, &inner)
+        } else {
+            None
         };
         let handled_externally = handled_response.is_some();
-        let response = handled_response.unwrap_or_else(|| {
+        let response = Zeroizing::new(handled_response.unwrap_or_else(|| {
             self.execute_inner_with_session(entry.authorization, &inner, Some(&mut entry.objects))
-        });
+        }));
         let response = if secure_response_fits(&response) {
             response
         } else {
-            Frame::error(DeviceError::WrongLength)
+            Zeroizing::new(Frame::error(DeviceError::WrongLength))
         };
         observer(entry.authorization, &inner, &response);
         let closes_session = matches!(
@@ -744,19 +754,21 @@ impl Device {
 
     /// Encode durable device state. Secure sessions and transport counters are
     /// intentionally excluded, just as they are on a physical power cycle.
-    pub fn persistent_state(&self) -> Result<Vec<u8>> {
+    /// The returned buffer contains plaintext keys and is wiped on drop.
+    pub fn persistent_state(&self) -> Result<Zeroizing<Vec<u8>>> {
         let objects = self
             .objects
             .values()
             .map(ObjectRecord::to_stored)
             .collect::<Result<Vec<_>>>()?;
-        let device_static_private = self
-            .device_static_private
-            .serialized()
-            .map_err(|_| DeviceError::StorageFailed)?
-            .as_slice()
-            .try_into()
-            .map_err(|_| DeviceError::StorageFailed)?;
+        let device_static_private = StoredDeviceKey(
+            self.device_static_private
+                .serialized()
+                .map_err(|_| DeviceError::StorageFailed)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| DeviceError::StorageFailed)?,
+        );
         let state = PersistentState {
             schema: PERSISTENT_STATE_SCHEMA.to_owned(),
             version: PERSISTENT_STATE_VERSION,
@@ -768,19 +780,15 @@ impl Device {
             options: self.options.clone(),
             audit: self.audit.clone(),
         };
-        let mut output = Vec::new();
-        ciborium::into_writer(&state, &mut output).map_err(|_| DeviceError::StorageFailed)?;
-        Ok(output)
+        secret_cbor::encode(&state)
     }
 
     /// Restore durable state for the configured serial number. Corrupt,
     /// foreign, or unsupported images are rejected rather than factory-reset.
     pub fn from_persistent_state(config: DeviceConfig, encoded: &[u8]) -> Result<Self> {
-        let mut input = Cursor::new(encoded);
-        let state: PersistentState =
-            ciborium::from_reader(&mut input).map_err(|_| DeviceError::InvalidData)?;
-        if input.position() != encoded.len() as u64
-            || state.schema != PERSISTENT_STATE_SCHEMA
+        let mut scratch = Zeroizing::new([0; 4096]);
+        let state: PersistentState = secret_cbor::decode(encoded, &mut scratch[..])?;
+        if state.schema != PERSISTENT_STATE_SCHEMA
             || !matches!(state.version, 1 | 2 | PERSISTENT_STATE_VERSION)
             || state.config.serial != config.serial
             || state.audit.entries.len() > usize::from(config.log_capacity)
@@ -797,7 +805,7 @@ impl Device {
         }
         let device_static_private = SoftwareSigningKey::from_serialized_for_kind(
             KeyKind::Ec(EcCurve::P256),
-            &state.device_static_private,
+            &state.device_static_private.0,
         )
         .map_err(|_| DeviceError::InvalidData)?;
         let stored_version = state.version;
@@ -1353,15 +1361,6 @@ fn authentication_key_length(algorithm: u8) -> Result<usize> {
         AUTHENTICATION_ALGORITHM_EC_P256 => Ok(64),
         _ => Err(DeviceError::InvalidData),
     }
-}
-
-fn random_device_static_private() -> Result<[u8; 32]> {
-    random_secret_key()?
-        .serialized()
-        .map_err(|_| DeviceError::StorageFailed)?
-        .as_slice()
-        .try_into()
-        .map_err(|_| DeviceError::StorageFailed)
 }
 
 fn parse_authentication_key_material(

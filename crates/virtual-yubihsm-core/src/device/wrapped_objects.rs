@@ -1,16 +1,21 @@
 use super::*;
+use der::asn1::OctetStringRef;
 
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
-struct Rfc8410PrivateKeyInfo {
+struct Rfc8410PrivateKeyInfo<'a> {
     version: u8,
     private_key_algorithm: AlgorithmIdentifierOwned,
-    private_key: OctetString,
+    private_key: &'a OctetStringRef,
 }
 
-fn montgomery_pkcs8(oid: ObjectIdentifier, key: &SoftwareMontgomeryKey) -> Result<Vec<u8>> {
-    let inner = OctetString::new(key.serialized().to_vec())
+fn montgomery_pkcs8(
+    oid: ObjectIdentifier,
+    key: &SoftwareMontgomeryKey,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let inner = OctetStringRef::new(&key.serialized())
         .map_err(|_| DeviceError::InvalidData)?
         .to_der()
+        .map(Zeroizing::new)
         .map_err(|_| DeviceError::InvalidData)?;
     Rfc8410PrivateKeyInfo {
         version: 0,
@@ -18,9 +23,10 @@ fn montgomery_pkcs8(oid: ObjectIdentifier, key: &SoftwareMontgomeryKey) -> Resul
             oid,
             parameters: None,
         },
-        private_key: OctetString::new(inner).map_err(|_| DeviceError::InvalidData)?,
+        private_key: OctetStringRef::new(&inner).map_err(|_| DeviceError::InvalidData)?,
     }
     .to_der()
+    .map(Zeroizing::new)
     .map_err(|_| DeviceError::InvalidData)
 }
 
@@ -36,19 +42,18 @@ fn montgomery_from_pkcs8(
     {
         return Err(DeviceError::InvalidData);
     }
-    let secret =
-        OctetString::from_der(info.private_key.as_bytes()).map_err(|_| DeviceError::InvalidData)?;
+    let secret = <&OctetStringRef>::from_der(info.private_key.as_bytes())
+        .map_err(|_| DeviceError::InvalidData)?;
     SoftwareMontgomeryKey::from_serialized(curve, secret.as_bytes())
         .map_err(|_| DeviceError::InvalidData)
 }
 
-pub(super) fn asymmetric_pkcs8(object: &ObjectRecord) -> Result<Vec<u8>> {
+pub(super) fn asymmetric_pkcs8(object: &ObjectRecord) -> Result<Zeroizing<Vec<u8>>> {
     if let Some((curve, oid)) = montgomery_algorithm(object.info.algorithm) {
         return montgomery_pkcs8(oid, montgomery_key_for_curve(object, curve)?);
     }
     signing_key(object)?
         .to_pkcs8_der()
-        .map(|encoded| encoded.to_vec())
         .map_err(|_| DeviceError::InvalidData)
 }
 
@@ -149,223 +154,198 @@ fn validate_wrapped_object(object: &ObjectRecord) -> Result<()> {
     }
 }
 
-fn wrapped_material(object: &ObjectRecord) -> Result<CborValue> {
-    let (kind, values) = match (&object.info.object_type, &object.material) {
-        (ObjectType::AsymmetricKey, ObjectMaterial::SigningKey(_))
-        | (ObjectType::AsymmetricKey, ObjectMaterial::MontgomeryKey(_))
-        | (ObjectType::WrapKey, ObjectMaterial::SigningKey(_))
-            if Algorithm::from_byte(object.info.algorithm).is_some_and(Algorithm::is_rsa_key)
-                || object.info.object_type == ObjectType::AsymmetricKey =>
-        {
-            (
-                WRAPPED_MATERIAL_PKCS8,
-                vec![CborValue::Bytes(asymmetric_pkcs8(object)?)],
-            )
-        }
-        (
-            ObjectType::WrapKey | ObjectType::HmacKey | ObjectType::SymmetricKey,
-            ObjectMaterial::Secret(value),
-        ) => (
-            WRAPPED_MATERIAL_SECRET,
-            vec![CborValue::Bytes(value.clone())],
-        ),
-        (ObjectType::Opaque | ObjectType::Template, ObjectMaterial::Opaque(value)) => (
-            WRAPPED_MATERIAL_OPAQUE,
-            vec![CborValue::Bytes(value.clone())],
-        ),
-        (ObjectType::PublicWrapKey, ObjectMaterial::Public(value)) => (
-            WRAPPED_MATERIAL_PUBLIC,
-            vec![CborValue::Bytes(value.clone())],
-        ),
-        (
-            ObjectType::AuthenticationKey,
-            ObjectMaterial::Authentication(AuthenticationKeyMaterial::Symmetric(value)),
-        ) => (
-            WRAPPED_MATERIAL_AUTHENTICATION_SYMMETRIC,
-            vec![CborValue::Bytes(value.clone())],
-        ),
-        (
-            ObjectType::AuthenticationKey,
-            ObjectMaterial::Authentication(AuthenticationKeyMaterial::Asymmetric(value)),
-        ) => (
-            WRAPPED_MATERIAL_AUTHENTICATION_ASYMMETRIC,
-            vec![CborValue::Bytes(value.clone())],
-        ),
-        (ObjectType::OtpAeadKey, ObjectMaterial::OtpAeadKey { nonce_id, key }) => (
-            WRAPPED_MATERIAL_OTP_AEAD,
-            vec![
-                CborValue::Bytes(nonce_id.to_vec()),
-                CborValue::Bytes(key.clone()),
-            ],
-        ),
-        _ => return Err(DeviceError::InvalidData),
-    };
-    Ok(CborValue::Array(
-        [vec![CborValue::Integer(kind.into())], values].concat(),
-    ))
+// Serialize borrowed bytes as CBOR byte strings without cloning key material
+// into an intermediate Value tree.
+struct Bytes<'a>(&'a [u8]);
+
+impl Serialize for Bytes<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
 }
 
-pub(super) fn encode_wrapped_object(object: &ObjectRecord) -> Result<Vec<u8>> {
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WrappedMaterial<'a> {
+    Single(u8, Bytes<'a>),
+    Otp(u8, Bytes<'a>, Bytes<'a>),
+}
+
+pub(super) fn encode_wrapped_object(object: &ObjectRecord) -> Result<Zeroizing<Vec<u8>>> {
     validate_wrapped_object(object)?;
-    let value = CborValue::Array(vec![
-        CborValue::Text(WRAPPED_OBJECT_SCHEMA.to_owned()),
-        CborValue::Integer(WRAPPED_OBJECT_VERSION.into()),
-        CborValue::Integer((object.info.object_type as u8).into()),
-        CborValue::Integer(object.info.id.into()),
-        CborValue::Integer(object.info.domains.into()),
-        CborValue::Bytes(object.info.capabilities.to_bytes().to_vec()),
-        CborValue::Integer(object.info.algorithm.into()),
-        CborValue::Integer((object.info.origin & 0x0f).into()),
-        CborValue::Bytes(object.info.label.clone()),
-        CborValue::Bytes(object.info.delegated_capabilities.to_bytes().to_vec()),
-        wrapped_material(object)?,
-    ]);
-    let mut output = Vec::new();
-    ciborium::into_writer(&value, &mut output).map_err(|_| DeviceError::StorageFailed)?;
+    let pkcs8;
+    let material = match &object.material {
+        ObjectMaterial::SigningKey(_) | ObjectMaterial::MontgomeryKey(_) => {
+            pkcs8 = asymmetric_pkcs8(object)?;
+            WrappedMaterial::Single(WRAPPED_MATERIAL_PKCS8, Bytes(&pkcs8))
+        }
+        ObjectMaterial::Secret(value) => {
+            WrappedMaterial::Single(WRAPPED_MATERIAL_SECRET, Bytes(value))
+        }
+        ObjectMaterial::Opaque(value) => {
+            WrappedMaterial::Single(WRAPPED_MATERIAL_OPAQUE, Bytes(value))
+        }
+        ObjectMaterial::Public(value) => {
+            WrappedMaterial::Single(WRAPPED_MATERIAL_PUBLIC, Bytes(value))
+        }
+        ObjectMaterial::Authentication(AuthenticationKeyMaterial::Symmetric(value)) => {
+            WrappedMaterial::Single(WRAPPED_MATERIAL_AUTHENTICATION_SYMMETRIC, Bytes(value))
+        }
+        ObjectMaterial::Authentication(AuthenticationKeyMaterial::Asymmetric(value)) => {
+            WrappedMaterial::Single(WRAPPED_MATERIAL_AUTHENTICATION_ASYMMETRIC, Bytes(value))
+        }
+        ObjectMaterial::OtpAeadKey { nonce_id, key } => {
+            WrappedMaterial::Otp(WRAPPED_MATERIAL_OTP_AEAD, Bytes(nonce_id), Bytes(key))
+        }
+        _ => return Err(DeviceError::InvalidData),
+    };
+    let info = &object.info;
+    let output = secret_cbor::encode(&(
+        WRAPPED_OBJECT_SCHEMA,
+        WRAPPED_OBJECT_VERSION,
+        info.object_type as u8,
+        info.id,
+        info.domains,
+        Bytes(&info.capabilities.to_bytes()),
+        info.algorithm,
+        info.origin & 0x0f,
+        Bytes(&info.label),
+        Bytes(&info.delegated_capabilities.to_bytes()),
+        material,
+    ))?;
     if output.len() > usize::from(u16::MAX) {
         return Err(DeviceError::WrongLength);
     }
     Ok(output)
 }
 
-fn wrapped_u8(value: CborValue) -> Result<u8> {
-    value
-        .into_integer()
-        .ok()
-        .and_then(|value| value.try_into().ok())
-        .ok_or(DeviceError::InvalidData)
+// Keep decoded byte strings guarded even when a later field or the
+// material type is invalid. Transfer ownership only into a validated field.
+#[derive(zeroize::ZeroizeOnDrop)]
+struct DecodedBytes(Vec<u8>);
+
+impl DecodedBytes {
+    fn take(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+
+    fn array<const N: usize>(&self) -> Result<[u8; N]> {
+        self.0
+            .as_slice()
+            .try_into()
+            .map_err(|_| DeviceError::InvalidData)
+    }
 }
 
-fn wrapped_u16(value: CborValue) -> Result<u16> {
-    value
-        .into_integer()
-        .ok()
-        .and_then(|value| value.try_into().ok())
-        .ok_or(DeviceError::InvalidData)
+impl<'de> Deserialize<'de> for DecodedBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = DecodedBytes;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a CBOR byte string")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(
+                self,
+                bytes: &[u8],
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(DecodedBytes(bytes.to_vec()))
+            }
+        }
+        deserializer.deserialize_bytes(Visitor)
+    }
 }
 
-fn wrapped_bytes(value: CborValue) -> Result<Vec<u8>> {
-    value.into_bytes().map_err(|_| DeviceError::InvalidData)
-}
+#[derive(Deserialize)]
+struct DecodedMaterial(u8, DecodedBytes, #[serde(default)] Option<DecodedBytes>);
 
 fn decode_wrapped_material(
     object_type: ObjectType,
     algorithm: Algorithm,
-    value: CborValue,
+    DecodedMaterial(kind, bytes, extra): DecodedMaterial,
 ) -> Result<ObjectMaterial> {
-    let CborValue::Array(values) = value else {
-        return Err(DeviceError::InvalidData);
-    };
-    let mut values = values.into_iter();
-    let kind = wrapped_u8(values.next().ok_or(DeviceError::InvalidData)?)?;
-    let material = match kind {
-        WRAPPED_MATERIAL_SECRET
-            if matches!(
-                object_type,
-                ObjectType::WrapKey | ObjectType::HmacKey | ObjectType::SymmetricKey
-            ) && !(object_type == ObjectType::WrapKey && algorithm.is_rsa_key()) =>
+    use ObjectType::*;
+    match (kind, object_type, extra) {
+        (WRAPPED_MATERIAL_SECRET, WrapKey | HmacKey | SymmetricKey, None)
+            if !(object_type == WrapKey && algorithm.is_rsa_key()) =>
         {
-            ObjectMaterial::Secret(wrapped_bytes(
-                values.next().ok_or(DeviceError::InvalidData)?,
-            )?)
+            Ok(ObjectMaterial::Secret(bytes.take()))
         }
-        WRAPPED_MATERIAL_PKCS8
-            if object_type == ObjectType::AsymmetricKey
-                || object_type == ObjectType::WrapKey && algorithm.is_rsa_key() =>
-        {
-            let encoded = wrapped_bytes(values.next().ok_or(DeviceError::InvalidData)?)?;
-            asymmetric_material_from_pkcs8(algorithm, &encoded)?
+        (WRAPPED_MATERIAL_PKCS8, AsymmetricKey, None) => {
+            asymmetric_material_from_pkcs8(algorithm, &bytes.0)
         }
-        WRAPPED_MATERIAL_OPAQUE
-            if matches!(object_type, ObjectType::Opaque | ObjectType::Template) =>
-        {
-            ObjectMaterial::Opaque(wrapped_bytes(
-                values.next().ok_or(DeviceError::InvalidData)?,
-            )?)
+        (WRAPPED_MATERIAL_PKCS8, WrapKey, None) if algorithm.is_rsa_key() => {
+            asymmetric_material_from_pkcs8(algorithm, &bytes.0)
         }
-        WRAPPED_MATERIAL_PUBLIC if object_type == ObjectType::PublicWrapKey => {
-            ObjectMaterial::Public(wrapped_bytes(
-                values.next().ok_or(DeviceError::InvalidData)?,
-            )?)
+        (WRAPPED_MATERIAL_OPAQUE, Opaque | Template, None) => {
+            Ok(ObjectMaterial::Opaque(bytes.take()))
         }
-        WRAPPED_MATERIAL_AUTHENTICATION_SYMMETRIC
-            if object_type == ObjectType::AuthenticationKey =>
-        {
-            ObjectMaterial::Authentication(AuthenticationKeyMaterial::Symmetric(wrapped_bytes(
-                values.next().ok_or(DeviceError::InvalidData)?,
-            )?))
-        }
-        WRAPPED_MATERIAL_AUTHENTICATION_ASYMMETRIC
-            if object_type == ObjectType::AuthenticationKey =>
-        {
-            ObjectMaterial::Authentication(AuthenticationKeyMaterial::Asymmetric(wrapped_bytes(
-                values.next().ok_or(DeviceError::InvalidData)?,
-            )?))
-        }
-        WRAPPED_MATERIAL_OTP_AEAD if object_type == ObjectType::OtpAeadKey => {
-            let nonce_id: [u8; 4] = wrapped_bytes(values.next().ok_or(DeviceError::InvalidData)?)?
-                .try_into()
-                .map_err(|_| DeviceError::InvalidData)?;
-            let key = wrapped_bytes(values.next().ok_or(DeviceError::InvalidData)?)?;
-            ObjectMaterial::OtpAeadKey { nonce_id, key }
-        }
-        _ => return Err(DeviceError::InvalidData),
-    };
-    if values.next().is_some() {
-        return Err(DeviceError::InvalidData);
+        (WRAPPED_MATERIAL_PUBLIC, PublicWrapKey, None) => Ok(ObjectMaterial::Public(bytes.take())),
+        (WRAPPED_MATERIAL_AUTHENTICATION_SYMMETRIC, AuthenticationKey, None) => Ok(
+            ObjectMaterial::Authentication(AuthenticationKeyMaterial::Symmetric(bytes.take())),
+        ),
+        (WRAPPED_MATERIAL_AUTHENTICATION_ASYMMETRIC, AuthenticationKey, None) => Ok(
+            ObjectMaterial::Authentication(AuthenticationKeyMaterial::Asymmetric(bytes.take())),
+        ),
+        (WRAPPED_MATERIAL_OTP_AEAD, OtpAeadKey, Some(key)) => Ok(ObjectMaterial::OtpAeadKey {
+            nonce_id: bytes.array()?,
+            key: key.take(),
+        }),
+        _ => Err(DeviceError::InvalidData),
     }
-    Ok(material)
 }
 
 pub(super) fn decode_wrapped_object(data: &[u8]) -> Result<ObjectRecord> {
     if data.len() > usize::from(u16::MAX) {
         return Err(DeviceError::WrongLength);
     }
-    let mut input = Cursor::new(data);
-    let value: CborValue =
-        ciborium::from_reader(&mut input).map_err(|_| DeviceError::InvalidData)?;
-    if input.position() != data.len() as u64 {
-        return Err(DeviceError::InvalidData);
-    }
-    let CborValue::Array(fields) = value else {
-        return Err(DeviceError::InvalidData);
-    };
-    if fields.len() != 11 {
-        return Err(DeviceError::InvalidData);
-    }
-    let mut fields = fields.into_iter();
-    if fields.next() != Some(CborValue::Text(WRAPPED_OBJECT_SCHEMA.to_owned()))
-        || wrapped_u8(fields.next().ok_or(DeviceError::InvalidData)?)? != WRAPPED_OBJECT_VERSION
-    {
-        return Err(DeviceError::InvalidData);
-    }
-    let object_type =
-        ObjectType::from_byte(wrapped_u8(fields.next().ok_or(DeviceError::InvalidData)?)?)
-            .ok_or(DeviceError::InvalidData)?;
-    let id = wrapped_u16(fields.next().ok_or(DeviceError::InvalidData)?)?;
-    let domains = wrapped_u16(fields.next().ok_or(DeviceError::InvalidData)?)?;
-    let capabilities = CapabilitySet::from_bytes(
-        wrapped_bytes(fields.next().ok_or(DeviceError::InvalidData)?)?
-            .try_into()
-            .map_err(|_| DeviceError::InvalidData)?,
+    #[derive(Deserialize)]
+    struct WrappedObject(
+        String,
+        u8,
+        u8,
+        u16,
+        u16,
+        DecodedBytes,
+        u8,
+        u8,
+        DecodedBytes,
+        DecodedBytes,
+        DecodedMaterial,
     );
-    let algorithm_byte = wrapped_u8(fields.next().ok_or(DeviceError::InvalidData)?)?;
-    let algorithm = Algorithm::from_byte(algorithm_byte).ok_or(DeviceError::InvalidData)?;
-    let origin = wrapped_u8(fields.next().ok_or(DeviceError::InvalidData)?)?;
-    if origin & 0xf0 != 0 {
-        return Err(DeviceError::InvalidData);
-    }
-    let label = wrapped_bytes(fields.next().ok_or(DeviceError::InvalidData)?)?;
-    let delegated_capabilities = CapabilitySet::from_bytes(
-        wrapped_bytes(fields.next().ok_or(DeviceError::InvalidData)?)?
-            .try_into()
-            .map_err(|_| DeviceError::InvalidData)?,
-    );
-    let material = decode_wrapped_material(
+
+    // Every definite byte string fits in the guarded scratch allocation.
+    let mut scratch = Zeroizing::new(vec![0; data.len()]);
+    let WrappedObject(
+        schema,
+        version,
         object_type,
-        algorithm,
-        fields.next().ok_or(DeviceError::InvalidData)?,
-    )?;
+        id,
+        domains,
+        capabilities,
+        algorithm_byte,
+        origin,
+        label,
+        delegated_capabilities,
+        material,
+    ) = secret_cbor::decode(data, &mut scratch)?;
+    if schema != WRAPPED_OBJECT_SCHEMA || version != WRAPPED_OBJECT_VERSION || origin & 0xf0 != 0 {
+        return Err(DeviceError::InvalidData);
+    }
+    let object_type = ObjectType::from_byte(object_type).ok_or(DeviceError::InvalidData)?;
+    let algorithm = Algorithm::from_byte(algorithm_byte).ok_or(DeviceError::InvalidData)?;
+    let capabilities = CapabilitySet::from_bytes(capabilities.array()?);
+    let delegated_capabilities = CapabilitySet::from_bytes(delegated_capabilities.array()?);
+    let material = decode_wrapped_material(object_type, algorithm, material)?;
+    let label = label.take();
     let mut record = ObjectRecord {
         info: ObjectInfo {
             capabilities,
@@ -382,7 +362,7 @@ pub(super) fn decode_wrapped_object(data: &[u8]) -> Result<ObjectRecord> {
         material,
     };
     record.normalize_info_length()?;
-    if encode_wrapped_object(&record)? != data {
+    if encode_wrapped_object(&record)?.as_slice() != data {
         return Err(DeviceError::InvalidData);
     }
     Ok(record)

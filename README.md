@@ -94,8 +94,9 @@ DTOs. A snapshot converts typed keys to the established compact material
 (RSA `p || q`, EC scalar, Ed25519/Ed448 seed, or X25519/X448 scalar), while wrapped
 asymmetric objects use PKCS#8. Restore decodes every DTO into a typed key and
 rejects the entire image if any key is invalid, before accepting commands.
-Private runtime keys and temporary serialized buffers carry zeroization-on-drop
-guarantees.
+Private runtime keys use zeroizing storage. The core wipes its snapshot buffers,
+wrapped-object plaintext and decrypted session frames on drop. Callers own
+any copies they make.
 
 The default core is a synchronous in-memory device. Its optional
 `persistent-runtime` feature owns the state-file lock, restoration or factory
@@ -275,6 +276,10 @@ representation is the strict canonical CBOR format described in the
 virtual-device round-trips and is intentionally separate from physical
 YubiHSM internal object serialization.
 
+RFC 10073 Composite ML-DSA signatures are available in `firmware-full`
+through the [virtual extension protocol](docs/virtual-extensions.md), with
+combined keys, standard encodings, signing, persistence and attestation.
+
 ### Key attestation
 
 `SignAttestationCertificate` uses the built-in identity for attesting ID zero.
@@ -314,7 +319,12 @@ owner is a startup error.
 The persistent runtime checks writer health before command processing and
 checks the mutation receipt or writer health before replying. Read-only
 commands also fail after a write failure. USB quiescence flushes pending
-changes before the worker acknowledges the supervisor.
+changes before the worker acknowledges the supervisor. Shutdown waits for an
+active transaction to register its mutations, closes the runtime to new
+commands, flushes pending writes and joins the writer before releasing the
+state lock. After shutdown or owner drop, old handles reject commands and
+session clearing with `BrokenPipe`, even if the same serial is reopened.
+A recorded writer failure takes precedence.
 
 The CBOR image is deliberately not encrypted. It contains private key material
 and Authentication Keys, so `STATE_DIRECTORY` is part of the trusted boundary
@@ -323,8 +333,11 @@ Secure sessions and secure-message counters are never serialized. `ResetDevice`
 clears objects, options, audit state and sessions, then reinstalls the factory
 Authentication Key and generates a new static P-256 device identity.
 
-Serialized bytes exist only while reading, writing, importing, or wrapping.
-They are not the authoritative in-memory object representation.
+`Device::persistent_state()` returns `Zeroizing<Vec<u8>>`. The writer borrows
+the bytes through publication and drops the buffer on success or failure.
+The runtime also guards the file contents during restore. Callers passing
+a slice to `Device::from_persistent_state` retain responsibility for clearing
+their own input. These memory safeguards leave the on-disk format unchanged.
 
 Persistent state retains the latest generation for every numeric object ID seen
 since the last device reset, including deleted objects. The mapping is shared
@@ -346,17 +359,33 @@ physical YubiKey. See the
 
 ## Compatibility behavior
 
-The reported object capacity follows the physical device's nominal 256-object
-limit. Once that many objects exist, `Get Storage Info` reports zero free object
-slots, but the virtual device continues to permit additional objects.
+### Storage capacity
+
+The [storage model](docs/storage-capacity.md) enforces 256 persistent objects
+and 1,024 pages of 126 bytes by default. The factory Authentication Key uses
+one object slot and one page. Creation or growth beyond either limit returns
+`STORAGE_FAILED` and preserves existing objects. USB and I2C workers accept
+`--unlimited-storage` to disable both limits explicitly.
+
+### Audit log
 
 Force-audit mode rejects ordinary authenticated commands when the audit log is
-full; it does not implicitly enable auditing for every command. `Create Session`
-and `Authenticate Session` may be configured for audit, but are never rejected
+full. Per-command settings determine which commands generate audit records.
+`Create Session` and `Authenticate Session` may be configured for audit, but are never rejected
 because the log is full, avoiding an authentication deadlock. Successful
 authentication that cannot be logged is reflected in the unlogged-authentication
-counter. The `Session Message` envelope itself can never be audited; its
-decrypted command is considered separately.
+counter. The core evaluates the decrypted command for auditing and excludes
+the `Session Message` envelope. When auditing is enabled for
+a command and space is available, the core records session capability denials
+with the same result code and session key ID for direct and encrypted requests.
+A missing session capability prevents a transport override from running.
+
+Audit entry numbers wrap from 65,535 to 1. `Set Log Index` acknowledges the
+matching entry and everything before it in log order, including across
+rollover and restart. An index absent from the retained log acknowledges
+nothing. For example, acknowledging 65,535 in `[65535, 1, 2]` leaves `[1, 2]`.
+
+### Frame size
 
 Successful command responses must fit the implementation's 8,192-byte maximum
 encrypted return frame. This permits an 8,189-byte unencrypted frame payload
@@ -368,9 +397,7 @@ payloads while keeping per-command memory bounded.
 Inconsistently encoded requests are rejected as `WRONG LENGTH` before command
 dispatch. An otherwise successful operation that produces too much return data
 is also reported as `WRONG LENGTH`. The USB worker reads one additional packet
-so a full-size frame with trailing data reaches this validation. `Reset Device`
-also renews the static P-256 device identity in addition to restoring the
-factory object and option state.
+so a full-size frame with trailing data reaches this validation.
 
 ## Worker lifecycle
 
@@ -547,13 +574,3 @@ protocols and products with which this test implementation interoperates.
 
 Licensed under either the [MIT License](LICENSE-MIT) or the
 [Apache License 2.0](LICENSE-APACHE), at your option.
-
-## Storage capacity
-
-The [device storage model](docs/storage-capacity.md) defaults to the physical
-256-object and 1,024-page limits. USB and I2C workers accept
-`--unlimited-storage` for explicit opt-out.
-
-RFC 10073 Composite ML-DSA signatures are available in `firmware-full`
-through the [virtual extension protocol](docs/virtual-extensions.md), with
-combined keys, standard encodings, signing, persistence and attestation.

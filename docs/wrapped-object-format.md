@@ -79,6 +79,12 @@ After decoding and validation, the logical object is encoded again and the
 result must exactly equal the input bytes. This also makes the nested PKCS #8
 representation canonical.
 
+The encoder borrows object material and writes into a zeroizing plaintext
+buffer. When the buffer grows, the old allocation is wiped before release.
+The decoder uses zeroizing scratch storage and guards decoded byte strings
+through validation. PKCS #8 buffers are wiped after use, including when
+a record is rejected.
+
 ## Cryptographic framing
 
 The CBOR value is plaintext only at the internal codec boundary. The wrapping

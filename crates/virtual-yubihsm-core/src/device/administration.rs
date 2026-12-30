@@ -32,7 +32,16 @@ impl Device {
 
     pub(super) fn set_log_index(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         let index = decode_request::<SetLogIndexRequest>(data)?.index;
-        self.audit.entries.retain(|entry| entry.number > index);
+        // Entry numbers wrap at 65535. Only the stored order tells us
+        // which entries precede an acknowledgement. Ignore stale indices.
+        if let Some(position) = self
+            .audit
+            .entries
+            .iter()
+            .position(|entry| entry.number == index)
+        {
+            self.audit.entries.drain(..=position);
+        }
         Ok(Vec::new())
     }
 

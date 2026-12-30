@@ -312,7 +312,7 @@ impl Device {
         let plaintext = if key_material_only {
             match target_key.object_type {
                 ObjectType::AsymmetricKey => asymmetric_pkcs8(target)?,
-                ObjectType::SymmetricKey => object_secret(target)?.to_vec(),
+                ObjectType::SymmetricKey => Zeroizing::new(object_secret(target)?.to_vec()),
                 _ => return Err(DeviceError::InvalidData),
             }
         } else {

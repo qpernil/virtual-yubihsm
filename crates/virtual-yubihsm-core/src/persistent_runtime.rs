@@ -4,9 +4,11 @@ use crate::{Device, DeviceConfig, Frame, SessionAuthorization};
 pub use durable_state::PersistenceMode;
 use durable_state::{StateLock, StatePersistence, StatePersistenceHandle, replace_file_atomically};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
+use zeroize::Zeroizing;
 
 /// Owns one durable virtual YubiHSM and its exclusive state lock.
 ///
@@ -91,13 +93,8 @@ impl PersistentDeviceHandle {
     where
         O: FnMut(SessionAuthorization, &Frame, &Frame),
     {
-        self.persistence.check_health()?;
         let (response, mutation) = {
-            let mut device = self
-                .persistence
-                .state()
-                .lock()
-                .map_err(|_| io::Error::other("virtual YubiHSM state lock poisoned"))?;
+            let mut device = self.lock_device()?;
             let response = device.handle_encoded_observing(encoded, observer);
             let mutation = device
                 .take_persistent_change()
@@ -115,24 +112,36 @@ impl PersistentDeviceHandle {
         Ok(response)
     }
 
-    pub fn clear_sessions(&self) -> io::Result<()> {
-        self.persistence
+    fn lock_device(&self) -> io::Result<std::sync::MutexGuard<'_, Device>> {
+        let device = self
+            .persistence
             .state()
             .lock()
-            .map_err(|_| io::Error::other("virtual YubiHSM state lock poisoned"))?
-            .clear_sessions();
+            .map_err(|_| io::Error::other("virtual YubiHSM state lock poisoned"))?;
+        // Shutdown takes this same mutex before closing admission.
+        self.persistence.check_health()?;
+        Ok(device)
+    }
+
+    pub fn clear_sessions(&self) -> io::Result<()> {
+        self.lock_device()?.clear_sessions();
         Ok(())
     }
 }
 
 fn load_or_create_state(config: DeviceConfig, path: &Path) -> io::Result<Device> {
-    match fs::read(path) {
-        Ok(encoded) => Device::from_persistent_state(config, &encoded).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("load persistent YubiHSM state {}: {error}", path.display()),
-            )
-        }),
+    match fs::File::open(path) {
+        Ok(mut file) => {
+            let mut encoded = Zeroizing::new(Vec::new());
+            file.read_to_end(&mut encoded)
+                .map_err(|error| with_path(error, "read persistent YubiHSM state", path))?;
+            Device::from_persistent_state(config, &encoded).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("load persistent YubiHSM state {}: {error}", path.display()),
+                )
+            })
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let device = Device::factory_default(config);
             replace_file_atomically(path, &encode_state(&device)?)?;
@@ -142,7 +151,7 @@ fn load_or_create_state(config: DeviceConfig, path: &Path) -> io::Result<Device>
     }
 }
 
-fn encode_state(device: &Device) -> io::Result<Vec<u8>> {
+fn encode_state(device: &Device) -> io::Result<Zeroizing<Vec<u8>>> {
     device
         .persistent_state()
         .map_err(|error| io::Error::other(format!("encode persistent YubiHSM state: {error}")))
@@ -216,6 +225,66 @@ mod tests {
             .shutdown()
             .unwrap();
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn stale_handles_cannot_execute_or_clear_sessions_after_shutdown_or_drop() {
+        for mode in [
+            PersistenceMode::Immediate,
+            PersistenceMode::Batched(std::time::Duration::from_secs(30)),
+        ] {
+            for explicit in [true, false] {
+                let directory = temporary_directory();
+                let open = || {
+                    PersistentDevice::open(DeviceConfig::default(), &directory, mode, || {})
+                        .unwrap()
+                };
+                let runtime = open();
+                let handle = runtime.handle();
+                let create = Frame::new(
+                    CommandCode::CreateSession as u8,
+                    [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+                )
+                .unwrap()
+                .encode();
+                let info = Frame::new(CommandCode::GetDeviceInfo as u8, [])
+                    .unwrap()
+                    .encode();
+                if explicit {
+                    runtime.shutdown().unwrap();
+                } else {
+                    drop(runtime);
+                }
+                let replacement = open();
+                assert_eq!(
+                    handle.execute(&info).unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+                assert_eq!(
+                    handle.execute(&create).unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+                assert_eq!(
+                    handle
+                        .persistence
+                        .state()
+                        .lock()
+                        .unwrap()
+                        .active_session_count(),
+                    0
+                );
+                assert_eq!(
+                    handle.clear_sessions().unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+                assert_eq!(
+                    replacement.handle().execute(&info).unwrap()[0],
+                    CommandCode::GetDeviceInfo as u8 | 0x80
+                );
+                replacement.shutdown().unwrap();
+                fs::remove_dir_all(directory).unwrap();
+            }
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ pub const MAX_DATA_LENGTH: usize = MAX_FRAME_LENGTH - HEADER_LENGTH;
 pub const RESPONSE_BIT: u8 = 0x80;
 pub const ERROR_COMMAND: u8 = 0x7f;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, zeroize::Zeroize)]
 pub struct Frame {
     pub command: u8,
     pub data: Vec<u8>,

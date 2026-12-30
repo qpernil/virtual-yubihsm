@@ -108,6 +108,12 @@ without also advancing the device log index, the command-line runner only
 allows this profile on a fresh in-process core. Future destructive hardware
 profiles must remain explicit and must never silently reset a device.
 
+The local qualification test `denied_secure_command_has_the_same_audit_entry_as_direct_execution`
+compares the entire log response for a denied `Get Pseudo Random` command
+through a secure session and through direct execution from identical state.
+Core tests cover log reclamation across rollover and restart. These checks
+use disposable in-memory devices and do not change the connector profiles.
+
 ## Running
 
 The complete fresh-core profile uses factory Authentication Key 1 and its
