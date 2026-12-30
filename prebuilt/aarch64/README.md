@@ -13,21 +13,19 @@ recovery ioctl. Hardware-like storage limits apply by default;
 The kernel module remains a separate target-local C build from
 `raspberry-pi-i2c-target`.
 
-Built on `build-host`, Ubuntu 26.04.1 LTS ARM64, with Rust 1.99.1, Cargo 1.99.1,
-and glibc 2.43, from these clean source revisions:
+Cross-compiled on macOS for `aarch64-unknown-linux-gnu` with Rust and Cargo
+1.101.0, Zig 0.15.2, a Debian 13 ARM64 sysroot and Rust LLD. The stripped
+release binary uses these clean source revisions:
 
 | Build input | Commit |
 | --- | --- |
-| `virtual-yubihsm` | `03fec3b0155df1ad51b3c5d46fb30f73c7a52d47` |
-| `software-key-core` | `59a0521b89c5a62e2ebfa522f396b2c2c34a5cb4` |
+| `virtual-yubihsm` | `f20245d8c6d8cc6b6524f6b1cead577983d0bd1e` |
+| `software-key-core` | `99e75e2ce44ad308cff44b0ffe436cac456fed6e` |
 
-The source commit's `Cargo.lock` records the dependency resolution. ML-DSA is
-pinned to upstream RustCrypto/signatures commit
-`a3690c4a0bd861fcf2bde0e38b3609e86c3fe89e`, retaining the matrix stack fix.
-The lockfile includes `crypto-bigint` 0.7.10, `elliptic-curve` 0.14.3,
-`der` 0.8.3, and ML-KEM 0.3.3. Expanded-key validation and persistent storage
-remain in the shared core; seeds, expanded keys, and consistent combined forms
-are supported, including keys whose seed is unavailable.
+The source commit's `Cargo.lock` records the dependency resolution.
+The worker supports [key attestation](../../README.md#key-attestation)
+with P-256 and RSA attesting keys. An embedded HSM served by
+`pkcs11rs-connector` uses the connector's own prebuilt executable.
 
 The AArch64 PIE executable requires at most
 `GLIBC_2.34`, compatible with Raspberry Pi OS Debian 13 using glibc 2.41.
@@ -37,10 +35,13 @@ Verify before installation:
 (cd prebuilt/aarch64 && sha256sum -c SHA256SUMS)
 ```
 
-Rebuild on a capable ARM64 machine with:
+For the cross-build, use the [connector toolchain setup](https://github.com/qpernil/pkcs11rs/blob/07e34835b378f99bce4c70dc166315bb0b04a2dc/deployment/raspberrypi-1/README.md#update-the-prebuilt)
+and run the following command. For a native build on a capable ARM64 host,
+omit `--target aarch64-unknown-linux-gnu`.
 
 ```sh
-cargo build --release --locked -p virtual-yubihsm-i2c
+cargo rustc --release --locked -p virtual-yubihsm-i2c \
+  --features firmware-full --target aarch64-unknown-linux-gnu -- -C strip=symbols
 ```
 
 Do not run Rust builds on `i2c-target-1` or `i2c-target-2`; they do not have
