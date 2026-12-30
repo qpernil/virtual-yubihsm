@@ -19,8 +19,8 @@ release binary uses these clean source revisions:
 
 | Build input | Commit |
 | --- | --- |
-| `virtual-yubihsm` | `f20245d8c6d8cc6b6524f6b1cead577983d0bd1e` |
-| `software-key-core` | `99e75e2ce44ad308cff44b0ffe436cac456fed6e` |
+| `virtual-yubihsm` | `487f85f0af16701947c7cecf4977176fed5cac3a` |
+| `software-key-core` | `7657ef333815fb72650d5e2218e511fc997b1bcd` |
 
 The source commit's `Cargo.lock` records the dependency resolution.
 The worker supports [key attestation](../../README.md#key-attestation)
