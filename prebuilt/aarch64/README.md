@@ -35,9 +35,28 @@ Verify before installation:
 (cd prebuilt/aarch64 && sha256sum -c SHA256SUMS)
 ```
 
-For the cross-build, use the [connector toolchain setup](https://github.com/qpernil/pkcs11rs/blob/07e34835b378f99bce4c70dc166315bb0b04a2dc/deployment/raspberrypi-1/README.md#update-the-prebuilt)
-and run the following command. For a native build on a capable ARM64 host,
-omit `--target aarch64-unknown-linux-gnu`.
+## Building for Cortex-A53
+
+Run Cargo from this workspace so it loads the [target settings](../../.cargo/config.toml).
+For `aarch64-unknown-linux-gnu`, two independent workarounds apply.
+
+- **835769** — Cargo requests `+fix-cortex-a53-835769` for Rust code compiled
+  for this target, including dependencies. LLVM separates memory accesses
+  from certain 64-bit multiply-accumulate instructions. This does not rewrite
+  precompiled libraries or handwritten assembly.
+- **843419** — The [worker build script](../../crates/virtual-yubihsm-i2c/build.rs)
+  passes `--fix-cortex-a53-843419` to the linker to handle sequences that
+  depend on page layout. Use a GCC or Clang driver with GNU ld or LLD.
+
+`RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` override the Cargo target flags.
+If setting either, include `-Ctarget-feature=+fix-cortex-a53-835769`.
+Rust 1.101 warns that this LLVM feature is unstable but passes it through.
+After toolchain changes, check the compiler arguments with `cargo rustc -vv`
+and verify the generated instructions against
+[Arm's errata notice, pages 20–21](https://documentation-service.arm.com/static/5fa29fddb209f547eebd361d#page=20).
+
+For a native build on a capable ARM64 GNU/Linux host, omit
+`--target aarch64-unknown-linux-gnu`.
 
 ```sh
 cargo rustc --release --locked -p virtual-yubihsm-i2c \
