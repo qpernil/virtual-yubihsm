@@ -37,23 +37,15 @@ Verify before installation:
 
 ## Building for Cortex-A53
 
-Run Cargo from this workspace so it loads the [target settings](../../.cargo/config.toml).
-For `aarch64-unknown-linux-gnu`, two independent workarounds apply.
+Both deployment boards have Cortex-A53 r0p4 cores with `REVIDR_EL1 = 0x80`.
+Bit 7 confirms the hardware fix for erratum 835769, so the build leaves
+that compiler option to the toolchain. Check this bit before deploying
+to other Cortex-A53 boards. See [Arm's implementation fixes for r0p4](https://documentation-service.arm.com/static/5fa29fddb209f547eebd361d#page=16).
 
-- **835769** — Cargo requests `+fix-cortex-a53-835769` for Rust code compiled
-  for this target, including dependencies. LLVM separates memory accesses
-  from certain 64-bit multiply-accumulate instructions. This does not rewrite
-  precompiled libraries or handwritten assembly.
-- **843419** — The [worker build script](../../crates/virtual-yubihsm-i2c/build.rs)
-  passes `--fix-cortex-a53-843419` to the linker to handle sequences that
-  depend on page layout. Use a GCC or Clang driver with GNU ld or LLD.
-
-`RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` override the Cargo target flags.
-If setting either, include `-Ctarget-feature=+fix-cortex-a53-835769`.
-Rust 1.101 warns that this LLVM feature is unstable but passes it through.
-After toolchain changes, check the compiler arguments with `cargo rustc -vv`
-and verify the generated instructions against
-[Arm's errata notice, pages 20–21](https://documentation-service.arm.com/static/5fa29fddb209f547eebd361d#page=20).
+Bit 8 is clear, so the [worker build script](../../crates/virtual-yubihsm-i2c/build.rs)
+passes `-Wl,--fix-cortex-a53-843419` for `aarch64-unknown-linux-gnu`.
+This sends the workaround directly to GNU ld or LLD even when the compiler
+driver ignores `-mfix-cortex-a53-843419` for this target.
 
 For a native build on a capable ARM64 GNU/Linux host, omit
 `--target aarch64-unknown-linux-gnu`.
