@@ -19,7 +19,7 @@ release binary uses these clean source revisions:
 
 | Build input | Commit |
 | --- | --- |
-| `virtual-yubihsm` | `3f01da6eff14e28a195c170ba9aa3681144257d2` |
+| `virtual-yubihsm` | `7ec995fca3236ffcb638495dd40cfc4eb2af07a0` |
 | `software-key-core` | `7657ef333815fb72650d5e2218e511fc997b1bcd` |
 
 The source commit's `Cargo.lock` records the dependency resolution.
