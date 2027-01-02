@@ -145,6 +145,12 @@ encoding. Object metadata records the logical seed length regardless of the
 stored representation, while private material stays
 inside the HSM object and secure session.
 
+Generated ML-DSA keys can be attested and can also act as
+[attestation signers](../README.md#key-attestation). As signers they use pure
+ML-DSA with an empty context over the DER certificate body. Composite signers
+use the RFC 10073 suite OID and both components with an empty context.
+The device computes the message representative for certificate signatures.
+
 `SignMlDsa` (`0x0d`) accepts exactly 67 bytes.
 
 ```text

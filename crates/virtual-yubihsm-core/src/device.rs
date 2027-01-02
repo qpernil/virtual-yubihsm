@@ -61,9 +61,12 @@ use x509_cert::{
     },
     name::Name,
     serial_number::SerialNumber,
-    time::Validity,
 };
 use zeroize::Zeroizing;
+
+// Shared, public test material. This certificate is readable at opaque ID zero
+// but consumes no object slot and is independent of the secure-channel key.
+const FACTORY_ATTESTATION_CERTIFICATE: &[u8] = include_bytes!("../attestation/test-attester.der");
 
 const MAX_OBJECTS: usize = 256;
 const STORAGE_PAGES: usize = 1024;
@@ -1020,6 +1023,9 @@ impl Device {
             CommandCode::GetTemplate => self.get_template(&request.data),
             CommandCode::GetOpaque => {
                 let id = decode_request::<GetOpaqueRequest>(&request.data)?.id;
+                if id == 0 {
+                    return Ok(FACTORY_ATTESTATION_CERTIFICATE.to_vec());
+                }
                 let object = self
                     .objects
                     .get(&ObjectKey {
@@ -1553,11 +1559,8 @@ fn object_subject_public_key_info(object: &ObjectRecord) -> Result<SubjectPublic
             .map_err(|_| DeviceError::InvalidData)?,
         });
     }
-    let public_key = signing_key(object)?.public_key();
-    if matches!(public_key, SoftwarePublicKey::MlDsa { .. }) {
-        return Err(DeviceError::InvalidData);
-    }
-    subject_public_key_info(&public_key).map_err(|_| DeviceError::InvalidData)
+    subject_public_key_info(&signing_key(object)?.public_key())
+        .map_err(|_| DeviceError::InvalidData)
 }
 
 fn attestation_metadata_extensions(

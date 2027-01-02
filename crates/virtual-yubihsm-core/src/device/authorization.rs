@@ -31,6 +31,11 @@ impl Device {
             }
             CommandCode::GetOpaque => {
                 let request = decode_request::<GetOpaqueRequest>(data)?;
+                if request.id == 0 {
+                    // The session capability was checked above. The factory
+                    // certificate has no user object or domain membership.
+                    return Ok(());
+                }
                 self.require_object_visible(
                     authorization,
                     ObjectKey {
@@ -273,18 +278,13 @@ impl Device {
                         },
                         Capability::SignAttestationCertificate,
                     )?;
-                    if self.objects.contains_key(&ObjectKey {
-                        object_type: ObjectType::Opaque,
-                        id: request.attesting_id,
-                    }) {
-                        self.require_object_visible(
-                            authorization,
-                            ObjectKey {
-                                object_type: ObjectType::Opaque,
-                                id: request.attesting_id,
-                            },
-                        )?;
-                    }
+                    self.require_object_visible(
+                        authorization,
+                        ObjectKey {
+                            object_type: ObjectType::Opaque,
+                            id: request.attesting_id,
+                        },
+                    )?;
                 }
                 Ok(())
             }

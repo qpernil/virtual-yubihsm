@@ -4,10 +4,15 @@ Virtual YubiHSM is an independent compatibility implementation. Its
 implementation sources are public standards, public vendor documentation,
 ordinary host APIs, and black-box interoperability tests.
 
-No proprietary firmware source code, internal documentation, cryptographic
-keys, attestation certificates, or other confidential material is included in,
-required to build, or accepted as an implementation source for this
-repository.
+The project excludes proprietary firmware source code, internal documentation,
+vendor keys, vendor attestation certificates and other confidential material
+from its sources and build inputs.
+
+The [attestation fixtures](crates/virtual-yubihsm-core/attestation) were
+generated independently with OpenSSL for this emulator. The shared RSA-2048
+key is intentionally public. Its certificate chains to a dedicated RSA-3072
+test root whose private key was discarded. These fixtures are suitable only
+for testing.
 
 Compatibility validation uses normal documented clients and independently
 observed protocol exchanges. Protocol facts and test transcripts become

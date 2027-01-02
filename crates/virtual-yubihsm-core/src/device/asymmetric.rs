@@ -1,5 +1,16 @@
 use super::*;
 
+// The private key is deliberately public test material. Parse it once and
+// keep it outside all device state, including snapshots and wrapped objects.
+static FACTORY_ATTESTER: std::sync::LazyLock<Result<SoftwareSigningKey>> =
+    std::sync::LazyLock::new(|| {
+        SoftwareSigningKey::from_pkcs8_der_for_kind(
+            KeyKind::Rsa { modulus_bits: 2048 },
+            include_bytes!("../../attestation/test-attester.pk8"),
+        )
+        .map_err(|_| DeviceError::StorageFailed)
+    });
+
 impl Device {
     pub(super) fn list_objects(
         &self,
@@ -249,50 +260,40 @@ impl Device {
             self.require_algorithm_enabled(target.info.algorithm)?;
             (object_subject_public_key_info(target)?, target.info.clone())
         };
-        let (attesting_private, issuer) = if attesting_id == 0 {
+        let (signer, template) = if attesting_id == 0 {
+            let key = FACTORY_ATTESTER.as_ref().map_err(|error| *error)?;
             (
-                &self.device_static_private,
-                format!("CN=Virtual YubiHSM {} Attestation", self.config.serial),
+                CertificateSigner::from_key(key),
+                FACTORY_ATTESTATION_CERTIFICATE,
             )
         } else {
             let attesting = self.asymmetric_object(authorization, attesting_id)?;
-            let algorithm =
-                Algorithm::from_byte(attesting.info.algorithm).ok_or(DeviceError::InvalidData)?;
-            if algorithm != Algorithm::EcP256 && !algorithm.is_rsa_key() {
-                return Err(DeviceError::InvalidData);
-            }
-            (
-                signing_key(attesting)?,
-                format!("CN=Virtual YubiHSM Attestation Key {attesting_id}"),
-            )
-        };
-        let signer =
-            CertificateSigner::from_key(attesting_private).map_err(|_| DeviceError::InvalidData)?;
-        let subject = Name::from_str(&format!("CN=YubiHSM Attestation id:0x{target_id:04x}"))
-            .map_err(|_| DeviceError::InvalidData)?;
-        let mut issuer = Name::from_str(&issuer).map_err(|_| DeviceError::InvalidData)?;
-        let mut validity = Validity::from_now(Duration::from_secs(10 * 365 * 86_400))
-            .map_err(|_| DeviceError::StorageFailed)?;
-        if attesting_id != 0
-            && let Some(template) = self.objects.get(&ObjectKey {
-                object_type: ObjectType::Opaque,
-                id: attesting_id,
-            })
-        {
-            authorization.require_visible(&template.info)?;
+            let template = self.enabled_key(authorization, ObjectType::Opaque, attesting_id)?;
             if template.info.algorithm != Algorithm::OpaqueX509Certificate as u8 {
                 return Err(DeviceError::InvalidData);
             }
             let ObjectMaterial::Opaque(encoded) = &template.material else {
                 return Err(DeviceError::InvalidData);
             };
-            let certificate =
-                x509_cert::Certificate::from_der(encoded).map_err(|_| DeviceError::InvalidData)?;
-            let tbs = certificate.tbs_certificate();
-            // The issuer certificate describes the signer. Its extensions belong to that key.
-            issuer = tbs.subject().clone();
-            validity = *tbs.validity();
-        }
+            // The template's own signature describes its parent CA. The
+            // attesting key selects the signature on the new certificate.
+            let signer = match &attesting.material {
+                ObjectMaterial::SigningKey(key @ SoftwareSigningKey::Ec(_)) => {
+                    CertificateSigner::ecdsa_sha256(key)
+                }
+                ObjectMaterial::SigningKey(key) => CertificateSigner::from_key(key),
+                ObjectMaterial::CompositeMlDsaKey(key) => CertificateSigner::from_composite(key),
+                _ => return Err(DeviceError::InvalidData),
+            };
+            (signer, encoded.as_slice())
+        };
+        let signer = signer.map_err(|_| DeviceError::InvalidData)?;
+        let certificate =
+            x509_cert::Certificate::from_der(template).map_err(|_| DeviceError::InvalidData)?;
+        let issuer = certificate.tbs_certificate().subject().clone();
+        let validity = *certificate.tbs_certificate().validity();
+        let subject = Name::from_str(&format!("CN=YubiHSM Attestation id:0x{target_id:04x}"))
+            .map_err(|_| DeviceError::InvalidData)?;
         let algorithm =
             Algorithm::from_byte(target_info.algorithm).ok_or(DeviceError::InvalidData)?;
         let profile = AttestationProfile {

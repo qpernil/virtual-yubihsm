@@ -1,10 +1,165 @@
 use super::*;
 use software_key_core::software_signing::SignatureScheme;
+use x509_cert::Certificate;
+
+fn attest(target: u16, issuer: u16) -> Frame {
+    Frame::new(
+        CommandCode::SignAttestationCertificate as u8,
+        [target.to_be_bytes(), issuer.to_be_bytes()].concat(),
+    )
+    .unwrap()
+}
+
+fn verify_rsa_attestation(issuer: &Certificate, cert: &Certificate) {
+    use rsa::pkcs8::DecodePublicKey;
+    let tbs = cert.tbs_certificate();
+    assert_eq!(tbs.issuer(), issuer.tbs_certificate().subject());
+    assert_eq!(tbs.signature(), cert.signature_algorithm());
+    assert_eq!(
+        tbs.signature().oid,
+        ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11")
+    );
+    let spki = issuer
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()
+        .unwrap();
+    let public = RsaPublicKey::from_public_key_der(&spki).unwrap();
+    software_key_core::rsa_signing::rsa_verify_pkcs1v15_digest(
+        &public,
+        RsaHashAlgorithm::Sha256,
+        &HashAlgorithm::Sha256.digest(&tbs.to_der().unwrap()),
+        cert.signature().as_bytes().unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn factory_attestation_has_a_shared_issuer_and_device_specific_leaves() {
+    use der::DecodePem;
+
+    let mut device = Device::factory_default(DeviceConfig::default());
+    let admin = device.session_authorization(1).unwrap();
+    let get = Frame::new(CommandCode::GetOpaque as u8, [0, 0]).unwrap();
+    let info = Frame::new(
+        CommandCode::GetObjectInfo as u8,
+        [0, 0, ObjectType::Opaque as u8],
+    )
+    .unwrap();
+    let restricted = SessionAuthorization {
+        capabilities: CapabilitySet::NONE,
+        ..admin
+    };
+    assert_eq!(
+        device.execute_inner(restricted, &get),
+        Frame::error(DeviceError::InsufficientPermissions)
+    );
+    assert_eq!(
+        device.execute_inner(admin, &info),
+        Frame::error(DeviceError::ObjectNotFound)
+    );
+    let der = device.execute_inner(admin, &get).data;
+    let issuer = Certificate::from_der(&der).unwrap();
+    let root = Certificate::from_pem(include_bytes!("../../../attestation/test-root.pem")).unwrap();
+    verify_rsa_attestation(&root, &issuer);
+    let tbs = issuer.tbs_certificate();
+    assert_eq!(
+        tbs.subject().to_string(),
+        "CN=Virtual YubiHSM Test Attestation"
+    );
+    assert!(
+        tbs.extensions()
+            .unwrap()
+            .iter()
+            .all(|ext| ext.extn_id != ObjectIdentifier::new_unwrap("1.3.6.1.4.1.41482.4.2"))
+    );
+    let ca = tbs
+        .extensions()
+        .unwrap()
+        .iter()
+        .find(|ext| ext.extn_id == ObjectIdentifier::new_unwrap("2.5.29.19"))
+        .unwrap();
+    let constraints = BasicConstraints::from_der(ca.extn_value.as_bytes()).unwrap();
+    assert!(constraints.ca);
+    assert_eq!(constraints.path_len_constraint, Some(0));
+    let device_key = Frame::new(CommandCode::GetDevicePublicKey as u8, []).unwrap();
+    let before = device.execute_plain(&device_key).data;
+    assert_eq!(before[0], AUTHENTICATION_ALGORITHM_EC_P256);
+    let reset = Frame::new(CommandCode::ResetDevice as u8, []).unwrap();
+    assert_eq!(
+        device.execute_inner(admin, &reset).command,
+        reset.command | 0x80
+    );
+    assert_ne!(device.execute_plain(&device_key).data, before);
+    let state = device.persistent_state().unwrap();
+    let restored = Device::from_persistent_state(device.config.clone(), &state).unwrap();
+    let other = Device::factory_default(DeviceConfig {
+        serial: 734,
+        ..DeviceConfig::default()
+    });
+    for mut device in [device, restored, other] {
+        let admin = device.session_authorization(1).unwrap();
+        assert_eq!(device.execute_inner(admin, &get).data, der);
+        let generate =
+            generate_asymmetric_key_request(42, 1, CapabilitySet::NONE, Algorithm::EcP256 as u8);
+        assert_eq!(
+            device.execute_inner(admin, &generate).data,
+            42_u16.to_be_bytes()
+        );
+        let cert =
+            Certificate::from_der(&device.execute_inner(admin, &attest(42, 0)).data).unwrap();
+        let leaf = cert.tbs_certificate();
+        verify_rsa_attestation(&issuer, &cert);
+        assert_eq!(cert.signature().as_bytes().unwrap().len(), 256);
+        assert_eq!(leaf.validity(), tbs.validity());
+        let obj = device.asymmetric_object(admin, 42).unwrap();
+        assert_eq!(
+            leaf.subject_public_key_info(),
+            &object_subject_public_key_info(obj).unwrap()
+        );
+        assert_attestation_metadata(leaf, &device.config, &obj.info);
+        let device_cert =
+            Certificate::from_der(&device.execute_inner(admin, &attest(0, 0)).data).unwrap();
+        verify_rsa_attestation(&issuer, &device_cert);
+        let spki = device_cert.tbs_certificate().subject_public_key_info();
+        assert_eq!(
+            &spki.subject_public_key.as_bytes().unwrap()[1..],
+            &device.execute_plain(&device_key).data[1..]
+        );
+    }
+}
+
+#[test]
+fn custom_attestation_rejects_invalid_templates() {
+    let mut device = Device::factory_default(DeviceConfig::default());
+    let admin = device.session_authorization(1).unwrap();
+    for (id, algorithm, payload) in [
+        (1, Algorithm::OpaqueData, FACTORY_ATTESTATION_CERTIFICATE),
+        (2, Algorithm::OpaqueX509Certificate, &[0x30, 0x00][..]),
+    ] {
+        let generate = generate_asymmetric_key_request(
+            id,
+            1,
+            CapabilitySet::from_capabilities([Capability::SignAttestationCertificate]),
+            Algorithm::EcP256 as u8,
+        );
+        assert_eq!(
+            device.execute_inner(admin, &generate).data,
+            id.to_be_bytes()
+        );
+        let mut data = object_header(id, b"issuer", 1, CapabilitySet::NONE, algorithm as u8);
+        data.extend_from_slice(payload);
+        let put = Frame::new(CommandCode::PutOpaque as u8, data).unwrap();
+        assert_eq!(device.execute_inner(admin, &put).data, id.to_be_bytes());
+        assert_eq!(
+            device.execute_inner(admin, &attest(0, id)),
+            Frame::error(DeviceError::InvalidData)
+        );
+    }
+}
 
 #[test]
 fn custom_attestation_uses_the_issuer_subject_and_the_target_key() {
-    use x509_cert::Certificate;
-
     let mut device = Device::factory_default(DeviceConfig::default());
     let admin = device.session_authorization(1).unwrap();
     let target = 0x00ad_u16;
@@ -21,32 +176,37 @@ fn custom_attestation_uses_the_issuer_subject_and_the_target_key() {
     let target_object = device.asymmetric_object(admin, target).unwrap();
     let target_spki = object_subject_public_key_info(target_object).unwrap();
     let target_info = target_object.info.clone();
-    let attest = |id: u16, issuer: u16| {
-        Frame::new(
-            CommandCode::SignAttestationCertificate as u8,
-            [id.to_be_bytes(), issuer.to_be_bytes()].concat(),
-        )
-        .unwrap()
-    };
     assert_eq!(
         device.execute_inner(admin, &attest(target, target)),
         Frame::error(DeviceError::InsufficientPermissions)
     );
 
-    for (id, algorithm, scheme, oid) in [
-        (
-            0x0300_u16,
-            Algorithm::Rsa2048,
-            SignatureScheme::RsaPkcs1Sha256,
-            "1.2.840.113549.1.1.11",
-        ),
-        (
-            0x0200,
-            Algorithm::EcP256,
-            SignatureScheme::EcdsaP256Sha256,
-            "1.2.840.10045.4.3.2",
-        ),
-    ] {
+    for algorithm in [
+        Algorithm::Rsa2048,
+        Algorithm::Rsa3072,
+        Algorithm::Rsa4096,
+        Algorithm::EcP224,
+        Algorithm::EcP256,
+        Algorithm::EcP384,
+        Algorithm::EcP521,
+        Algorithm::EcK256,
+        Algorithm::EcBrainpoolP256,
+        Algorithm::EcBrainpoolP384,
+        Algorithm::EcBrainpoolP512,
+        Algorithm::Ed25519,
+        Algorithm::Ed448,
+        Algorithm::MlDsa44,
+        Algorithm::MlDsa65,
+        Algorithm::MlDsa87,
+        Algorithm::CompositeMlDsa44P256,
+        Algorithm::CompositeMlDsa44Ed25519,
+        Algorithm::CompositeMlDsa65P384,
+        Algorithm::CompositeMlDsa87P384,
+    ]
+    .into_iter()
+    .filter(|alg| alg.supported_by_firmware())
+    {
+        let id = 0x0200 + algorithm as u16;
         let generate = generate_asymmetric_key_request(
             id,
             1,
@@ -57,8 +217,18 @@ fn custom_attestation_uses_the_issuer_subject_and_the_target_key() {
             device.execute_inner(admin, &generate).data,
             id.to_be_bytes()
         );
-        // The device-issued certificate has distinct names and its own key metadata.
-        let der = device.execute_inner(admin, &attest(id, 0)).data;
+        let request = attest(target, id);
+        assert_eq!(
+            device.execute_inner(admin, &request),
+            Frame::error(DeviceError::ObjectNotFound)
+        );
+        // Hardware accepts a P-256 template even for a larger EC signer.
+        // Use the actual signer below to verify the resulting signature.
+        let template_id = match algorithm {
+            Algorithm::EcP384 | Algorithm::EcP521 => 0x0200 + Algorithm::EcP256 as u16,
+            _ => id,
+        };
+        let der = device.execute_inner(admin, &attest(template_id, 0)).data;
         let issuer = Certificate::from_der(&der).unwrap();
         let issuer_tbs = issuer.tbs_certificate();
         assert_ne!(issuer_tbs.subject(), issuer_tbs.issuer());
@@ -73,7 +243,6 @@ fn custom_attestation_uses_the_issuer_subject_and_the_target_key() {
         let put = Frame::new(CommandCode::PutOpaque as u8, data).unwrap();
         assert_eq!(device.execute_inner(admin, &put).data, id.to_be_bytes());
 
-        let request = attest(target, id);
         let restricted = SessionAuthorization {
             domains: 1,
             ..admin
@@ -104,23 +273,69 @@ fn custom_attestation_uses_the_issuer_subject_and_the_target_key() {
         assert_attestation_metadata(tbs, &device.config, &target_info);
 
         assert_eq!(cert.signature_algorithm(), tbs.signature());
-        assert_eq!(
-            cert.signature_algorithm().oid,
-            ObjectIdentifier::new_unwrap(oid)
-        );
-        let signature = cert.signature().as_bytes().unwrap();
-        let raw;
-        let signature = if algorithm == Algorithm::EcP256 {
-            raw = software_key_core::software_signing::ecdsa_signature_from_der(signature, 32)
-                .unwrap();
-            &raw[..]
-        } else {
-            signature
-        };
-        let key = signing_key(device.asymmetric_object(admin, id).unwrap()).unwrap();
-        key.public_key()
-            .verify_message(scheme, &tbs.to_der().unwrap(), signature)
+        let object = device.asymmetric_object(admin, id).unwrap();
+        verify_user_attestation(object, algorithm, &cert);
+    }
+}
+
+fn verify_user_attestation(object: &ObjectRecord, algorithm: Algorithm, cert: &Certificate) {
+    let tbs = cert.tbs_certificate();
+    let body = tbs.to_der().unwrap();
+    let signature = cert.signature().as_bytes().unwrap();
+    let oid = cert.signature_algorithm().oid;
+    if let ObjectMaterial::CompositeMlDsaKey(key) = &object.material {
+        assert_eq!(oid, key.construction().oid());
+        software_key_core::composite_ml_dsa::verify(
+            key.construction(),
+            &key.public_key(),
+            &body,
+            &[],
+            signature,
+        )
+        .unwrap();
+        return;
+    }
+    let public = signing_key(object).unwrap().public_key();
+    match algorithm.signing_key_kind().unwrap() {
+        KeyKind::Ec(curve) => {
+            assert_eq!(oid, ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2"));
+            let raw = software_key_core::software_signing::ecdsa_signature_from_der(
+                signature,
+                curve.field_bytes(),
+            )
             .unwrap();
+            public
+                .verify_prehash(
+                    curve.signature_scheme(),
+                    &HashAlgorithm::Sha256.digest(&body),
+                    &raw,
+                )
+                .unwrap();
+        }
+        KeyKind::Rsa { .. } => {
+            assert_eq!(oid, ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11"));
+            public
+                .verify_message(SignatureScheme::RsaPkcs1Sha256, &body, signature)
+                .unwrap();
+        }
+        KeyKind::Edwards(curve) => {
+            assert_eq!(
+                oid,
+                object_subject_public_key_info(object)
+                    .unwrap()
+                    .algorithm
+                    .oid
+            );
+            public
+                .verify_message(curve.signature_scheme(), &body, signature)
+                .unwrap();
+        }
+        KeyKind::MlDsa(set) => {
+            assert_eq!(oid, set.oid());
+            public
+                .verify_message(SignatureScheme::MlDsa(set), &body, signature)
+                .unwrap();
+        }
     }
 }
 
@@ -599,7 +814,6 @@ fn post_quantum_seed_imports_use_existing_asymmetric_object_commands() {
 #[cfg(feature = "firmware-full")]
 fn concrete_hybrid_kems_generate_import_operate_attest_and_persist() {
     use der::Decode;
-    use x509_cert::Certificate;
 
     let config = DeviceConfig::default();
     let mut device = Device::factory_default(config.clone());

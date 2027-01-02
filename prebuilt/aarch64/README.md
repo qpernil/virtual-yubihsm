@@ -23,8 +23,10 @@ release binary uses these clean source revisions:
 | `software-key-core` | `7657ef333815fb72650d5e2218e511fc997b1bcd` |
 
 The source commit's `Cargo.lock` records the dependency resolution.
-The worker supports [key attestation](../../README.md#key-attestation)
-with P-256 and RSA attesting keys. An embedded HSM served by
+This binary uses the P-256 device key for attesting ID zero and supports
+P-256 and RSA user signers. The [shared RSA test identity and expanded
+signer support](../../README.md#key-attestation) require a build from the
+corresponding sources. An embedded HSM served by
 `pkcs11rs-connector` uses the connector's own prebuilt executable.
 
 The AArch64 PIE executable requires at most

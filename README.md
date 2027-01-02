@@ -247,8 +247,8 @@ generate a replacement and revoke the old credential before resuming.
   symmetric key material as a virtual extension;
 - Yubico OTP AES-128/192/256 AEAD keys, credential creation/randomization,
   rewrapping and OTP decryption with private-ID and CRC validation;
-- [generated-key attestation](#key-attestation) signed by the built-in P-256
-  device identity or a domain-authorized P-256 or RSA key;
+- [generated-key attestation](#key-attestation) signed by the shared RSA-2048
+  test identity or a domain-authorized user signing key;
 - force-audit, per-command audit, algorithm-toggle and FIPS-mode options,
   chained log entries and log-index reclamation;
 - versioned CBOR persistence of objects, device identity, sequence metadata,
@@ -282,10 +282,49 @@ combined keys, standard encodings, signing, persistence and attestation.
 
 ### Key attestation
 
-`SignAttestationCertificate` uses the built-in identity for attesting ID zero.
-A user attesting key must have the `sign-attestation-certificate` capability.
-P-256 uses ECDSA with SHA-256. RSA-2048, RSA-3072 and RSA-4096 use PKCS #1
-v1.5 with SHA-256.
+The two IDs in `SignAttestationCertificate` have independent roles. The
+target ID identifies a generated asymmetric key. Target ID zero selects the
+P-256 secure-channel public key returned by `GetDevicePublicKey`. The
+attesting ID selects the signer. The session needs
+`sign-attestation-certificate`.
+
+**Attesting ID zero** uses a shared RSA-2048 test key. `GetOpaque` with ID
+zero and the session's `get-opaque` capability returns its DER CA certificate.
+It has no device serial number. It is absent from `ListObjects`, and
+`GetObjectInfo` returns `OBJECT_NOT_FOUND`. The key and certificate are built
+into the emulator, outside the object store and snapshots. A factory reset
+preserves them while rotating the secure-channel key.
+
+The [test root](crates/virtual-yubihsm-core/attestation/test-root.pem)
+signs the [factory certificate](crates/virtual-yubihsm-core/attestation/test-attester.der).
+The root private key was discarded. The [attestation private key](crates/virtual-yubihsm-core/attestation/test-attester.pk8)
+is **public test material**. Anyone can issue certificates with it. Use the
+chain only for interoperability tests. It provides no evidence of hardware
+origin or device identity and has no connection to a Yubico CA.
+
+**Nonzero attesting IDs** require a visible asymmetric key with
+`sign-attestation-certificate` and a visible opaque X.509 certificate at the
+same ID. A missing or hidden template returns `OBJECT_NOT_FOUND`. An opaque
+object of the wrong type or a malformed certificate returns `INVALID_DATA`.
+The template supplies the issuer name from its subject and the validity
+period. The device does not verify the template's signature or require its
+public key to match the signer. To verify the result with the template,
+provision a certificate for the actual signing key.
+
+The attesting key determines the signature independently of the target and
+the template's own signature. The command has no digest or padding selector.
+
+| Attesting key | Certificate signature |
+| --- | --- |
+| RSA-2048, RSA-3072, RSA-4096 | PKCS #1 v1.5 with SHA-256 |
+| NIST P-224, P-256, P-384, P-521, secp256k1 and supported Brainpool curves | ECDSA with SHA-256 |
+| Ed25519, Ed448 | Pure EdDSA for the selected curve |
+| ML-DSA-44, ML-DSA-65, ML-DSA-87 | Pure ML-DSA, empty context |
+| Composite ML-DSA | RFC 10073 suite signature, empty context |
+
+Ed25519 attestation is a virtual extension even in the baseline profile.
+Ed448, ML-DSA and composite keys require `firmware-full`. Agreement-only
+and KEM keys cannot sign. The complete response must fit the secure frame.
 
 The subject identifies the target key, for example
 `CN=YubiHSM Attestation id:0x560d`, following
@@ -296,11 +335,9 @@ key metadata come from the target. The [YubiHSM extensions](https://docs.yubico.
 use DER-encoded values. Binary labels that cannot be encoded as UTF-8 use
 an OCTET STRING.
 
-If a user attesting key has a same-ID opaque X.509 certificate, the session
-must also be able to see it. Its complete subject becomes the issuer and its
-validity period is copied. Its extensions are not inherited. In the absence
-of a certificate the emulator supplies a virtual issuer name and ten-year
-validity.
+The device serial number and firmware version in the issued certificate
+come from the running device. The signer's certificate extensions are never
+copied. Both built-in and user signers supply the issuer and validity period.
 
 ## Persistence
 
